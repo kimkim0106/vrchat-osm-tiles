@@ -1,0 +1,57 @@
+name: R2 の古いタイルを消す
+
+# v4 のシートとまとめた .bin は中身のハッシュの名前で R2 に置き、焼き直しても前のファイルを消さない (r2_upload.py)。
+# そのうち、今の床の manifest (R2 の v4/floors/*/manifest.json) が指さないものを消す (r2_prune.py の冒頭)。
+# 手動でだけ動かす。既定は数えるだけで、結果は実行の Summary に出る。確かめてから delete を付けて動かし直す。
+# 消す前に、公開中のワールドに焼き込んだ manifest と R2 の床の manifest が同じことを確かめる
+# (焼き直してワールドをまだ上げていないときに消すと、公開中のワールドが読むファイルが消える)。
+
+on:
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: "本当に消す (外すと数えるだけ)"
+        type: boolean
+        required: false
+        default: false
+      old_dists:
+        description: "丸ごと消す、配っていない版 (カンマ区切り。例 v2。空なら v4 の古いファイルだけ)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# pages.yml と同時に動かさない (上げたばかりのシートを、床の manifest を上げる前に消さないため)
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+
+      - name: 古いファイルを数える / 消す
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          DELETE: ${{ inputs.delete }}
+          OLD_DISTS: ${{ inputs.old_dists }}
+        run: |
+          set -euo pipefail
+          args=(--old-dists "$OLD_DISTS")
+          if [ "$DELETE" = "true" ]; then args+=(--delete); fi
+          python r2_prune.py "${args[@]}"
