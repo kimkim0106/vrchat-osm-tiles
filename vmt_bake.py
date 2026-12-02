@@ -469,7 +469,17 @@ WIDE_OSM_WATER = {"ocean", "sea", "bay", "strait", "lake"}   # water_name レイ
 # OpenMapTiles の transportation_name は高速が z6、国道が z8、IC・JCT が z10 から入っている (都道府県道は z12 からなので出さない)。
 # 高速は主な駅の後・町の前、国道は区の後・駅の前、IC・JCT は川の後
 WIDE_ROAD = {9: 3.5, 10: 5.5, 12: 6.8}
-WIDE_CATEGORIES = (0, 1) + tuple(WIDE_ROAD) + NATURE_CATEGORIES  # 広域の地図に出る種類 (manifest の labelCategories)
+# 広域の地図の路線名 (14) と道路名 (13) (ワールド側 Issue #104)。(優先度, 字の大きさ)。WIDE_KINDS と同じ尺度で、
+# どちらも駅の後・川の前 (駅を押し出さないように)。SA・PA は IC・JCT と同じ種類 12 で WIDE_ROAD[12]。
+# 路線名と SA・PA は配信側の独自スキーマ (extra_labels.yml) の railname / sapa を広域のズームでも作ったもの。
+# 線の名前は WIDE_LINE_NAME_MINZ より下のズーム (日本全体の z7・z8) には載せない (候補が多く、地名の入れ物があふれて
+# 駅・川が落ちるため)。同じ名前は WIDE_LINE_NAME_DEDUP_M 以内を 1 つにする (線路は上下線・区間ごとに way が分かれている)
+WIDE_LINE_NAME = {13: (6.2, 11), 14: (6.3, 11)}
+WIDE_LINE_NAME_MINZ = 9
+WIDE_LINE_NAME_DEDUP_M = 3000.0
+# 広域の地図の道路名に出す道路の class (都市の床の _ROAD_NAME_CLASSES より上の道路だけ。高速は番号の看板と別に名前も出す)
+_WIDE_ROAD_NAME_CLASSES = ("motorway", "trunk", "primary")
+WIDE_CATEGORIES = (0, 1) + tuple(WIDE_ROAD) + tuple(sorted(WIDE_LINE_NAME)) + NATURE_CATEGORIES  # 広域の地図に出る種類 (manifest の labelCategories)
 WIDE_NATURE = {
     "sea": (2.5, 13),    # water_name の ocean / sea
     "bay": (4.5, 12),    # bay / strait
@@ -682,6 +692,10 @@ DEFAULT_STYLE = [
     {"name": "road-primary", "layer": "transportation", "class": ["primary"], "type": "line", "color": "#fde293", "width": 6.0},
     {"name": "road-trunk", "layer": "transportation", "class": ["trunk"], "type": "line", "color": "#fbc77a", "width": 7.0},
     {"name": "road-motorway", "layer": "transportation", "class": ["motorway"], "type": "line", "color": "#f9a55a", "width": 8.0},
+    # 市区町村 (admin_level 7) と政令市の区 (8) の境界 (ワールド側 Issue #100)。陸上の線だけ。都道府県境より細く、先に描く
+    # (都道府県境と重なる所は都道府県境が上)。広域の地図 (--boundary-levels) では描かない (z10 以下に元データが無い)
+    {"name": "boundary-municipal", "layer": "boundary", "type": "line", "color": "#9e7bb5", "width": 0.8,
+     "admin_levels": [7, 8]},
     {"name": "boundary", "layer": "boundary", "type": "line", "color": "#9e7bb5", "width": 1.5, "max_admin_level": 4},
 ]
 
@@ -1118,7 +1132,8 @@ def label_candidates(db, z, tiles):
 def road_candidates(layer, z, tx, ty, cands, wide=False):
     """道路番号の候補 (POI_CATEGORIES の 9..11) と IC・JCT の名前の候補 (12) を cands に足す。
     同じ番号・名前の近いものは merge_labels が 1 つにする。
-    wide なら広域の地図: 高速・国道の番号と IC・JCT を、ズームによらず WIDE_ROAD の優先度で足す (道路名と都道府県道は足さない)。"""
+    wide なら広域の地図: 高速・国道の番号と IC・JCT を、ズームによらず WIDE_ROAD の優先度で足す (都道府県道は足さない)。
+    道路名は高速・国道 (_WIDE_ROAD_NAME_CLASSES) の日本語の名前を WIDE_LINE_NAME の優先度で足す。"""
     if not layer:
         return
     scale = EXTENT / float(layer["extent"])
@@ -1141,6 +1156,13 @@ def road_candidates(layer, z, tx, ty, cands, wide=False):
             continue
         if not wide and feat["props"].get("class") in _ROAD_NAME_CLASSES and feat["props"].get("subclass") != "junction":
             line_name_candidate(feat, 13, scale, z, tx, ty, cands)
+        if wide and z >= WIDE_LINE_NAME_MINZ and feat["props"].get("class") in _WIDE_ROAD_NAME_CLASSES \
+                and feat["props"].get("subclass") != "junction":
+            local = feat["props"].get("name:ja") or feat["props"].get("name")
+            if isinstance(local, str) and _has_japanese(local):
+                pri, size = WIDE_LINE_NAME[13]
+                line_name_candidate(feat, 13, scale, z, tx, ty, cands, pri=pri, size=size, margin=4,
+                                    dedup=WIDE_LINE_NAME_DEDUP_M)
         rc = road_category(feat["props"])
         if rc is None:
             continue
@@ -1167,8 +1189,9 @@ def road_candidates(layer, z, tx, ty, cands, wide=False):
         cands.append(c)
 
 
-def line_name_candidate(feat, cat, scale, z, tx, ty, cands, pri=None, size=None, margin=None):
-    """線の名前 (道路名 13・路線名 14・川 18) の候補を線の真ん中に足す。pri / size / margin は種類の既定を替えるとき (広域の地図)。"""
+def line_name_candidate(feat, cat, scale, z, tx, ty, cands, pri=None, size=None, margin=None, dedup=None):
+    """線の名前 (道路名 13・路線名 14・川 18) の候補を線の真ん中に足す。pri / size / margin は種類の既定を替えるとき (広域の地図)。
+    dedup (m) は merge_labels が近くの同名を 1 つにする距離を、種類の既定から替えるとき。"""
     pc = POI_CATEGORIES[cat]
     if pri is None and z < pc.get("minz", 0):
         return
@@ -1186,20 +1209,23 @@ def line_name_candidate(feat, cat, scale, z, tx, ty, cands, pri=None, size=None,
     x, y = placed[0] * scale, placed[1] * scale
     if not (0 <= x < EXTENT and 0 <= y < EXTENT):  # 余白にある線は隣のタイルが持っている
         return
-    cands.append({"pri": pri, "rank": 99, "name": name, "cat": cat, "x": tx * EXTENT + x, "y": ty * EXTENT + y,
-                  "size": size, "margin": margin * LABEL_CONFIG["spacing"], "repeat": pc["repeat"],
-                  "rot": placed[2] + 1})
+    c = {"pri": pri, "rank": 99, "name": name, "cat": cat, "x": tx * EXTENT + x, "y": ty * EXTENT + y,
+         "size": size, "margin": margin * LABEL_CONFIG["spacing"], "repeat": pc["repeat"], "rot": placed[2] + 1}
+    if dedup is not None:
+        c["dedup"] = dedup
+    cands.append(c)
 
 
-def extra_candidates(decoded, z, tx, ty, cands):
+def extra_candidates(decoded, z, tx, ty, cands, wide=False):
     """配信側が planetiler の独自スキーマで足したレイヤー (sapa = SA・PA の点、railname = 線路の線) の候補。
-    無いタイル (古い MBTiles、z14 より下) では何もしない。"""
+    無いタイル (古い MBTiles、都市の床の z14 より下) では何もしない。
+    wide なら広域の地図: ズームによらず WIDE_ROAD[12] と WIDE_LINE_NAME[14] の優先度で足す (路線名は日本語の名前だけ)。"""
     layer = decoded.get("sapa")
     if layer:
         scale = EXTENT / float(layer["extent"])
         jc = POI_CATEGORIES[12]
         for feat in layer["features"]:
-            if feat["type"] != 1 or not feat["geom"] or z < jc["minz"]:
+            if feat["type"] != 1 or not feat["geom"] or (not wide and z < jc["minz"]):
                 continue
             name = sapa_name(feat["props"], LABEL_CONFIG["lang"])
             if name is None:
@@ -1207,8 +1233,9 @@ def extra_candidates(decoded, z, tx, ty, cands):
             x, y = feat["geom"][0][0][0] * scale, feat["geom"][0][0][1] * scale
             if not (0 <= x < EXTENT and 0 <= y < EXTENT):
                 continue
-            cands.append({"pri": jc["pri"], "rank": 99, "name": name, "cat": 12, "x": tx * EXTENT + x,
-                          "y": ty * EXTENT + y, "size": jc["size"], "margin": jc["margin"] * LABEL_CONFIG["spacing"]})
+            cands.append({"pri": WIDE_ROAD[12] if wide else jc["pri"], "rank": 99, "name": name, "cat": 12,
+                          "x": tx * EXTENT + x, "y": ty * EXTENT + y, "size": jc["size"],
+                          "margin": jc["margin"] * LABEL_CONFIG["spacing"]})
     layer = decoded.get("railname")
     if layer:
         scale = EXTENT / float(layer["extent"])
@@ -1217,7 +1244,17 @@ def extra_candidates(decoded, z, tx, ty, cands):
                 continue
             if feat["props"].get("usage") in ("military", "industrial"):
                 continue  # 工場や基地の中の線路 (貨物線は出す。利用者の判断)
-            line_name_candidate(feat, 14, scale, z, tx, ty, cands)
+            if wide:
+                if z < WIDE_LINE_NAME_MINZ:
+                    continue
+                local = feat["props"].get("name:ja") or feat["props"].get("name")
+                if not isinstance(local, str) or not _has_japanese(local):
+                    continue
+                pri, size = WIDE_LINE_NAME[14]
+                line_name_candidate(feat, 14, scale, z, tx, ty, cands, pri=pri, size=size, margin=4,
+                                    dedup=WIDE_LINE_NAME_DEDUP_M)
+            else:
+                line_name_candidate(feat, 14, scale, z, tx, ty, cands)
 
 
 def _nature_name(props, lang):
@@ -1391,7 +1428,8 @@ def wide_nature_candidates(decoded, z, tx, ty, cands):
 
 
 def wide_candidates(db, z, tiles):
-    """広域の地図の地名の候補 (LABEL_CONFIG["wide"] の点と、OpenStreetMap の島・海・湖・山頂・川・道路番号・IC・JCT)。優先度順に並べて返す。"""
+    """広域の地図の地名の候補 (LABEL_CONFIG["wide"] の点と、OpenStreetMap の島・海・湖・山頂・川・道路番号・IC・JCT・SA・PA・
+    道路名・路線名)。優先度順に並べて返す。"""
     inside = set(tiles)
     cands = []
     names = set()
@@ -1412,9 +1450,11 @@ def wide_candidates(db, z, tiles):
         data = read_tile(db, z, tx, ty)
         if not data:
             continue
-        decoded = decode_mvt(data, only=("place", "water_name", "mountain_peak", "waterway", "transportation_name"))
+        decoded = decode_mvt(data, only=("place", "water_name", "mountain_peak", "waterway", "transportation_name",
+                                         "sapa", "railname"))
         wide_nature_candidates(decoded, z, tx, ty, cands)
         road_candidates(decoded.get("transportation_name"), z, tx, ty, roads, wide=True)
+        extra_candidates(decoded, z, tx, ty, roads, wide=True)
         for lname, classes in (("place", WIDE_OSM_PLACE), ("water_name", WIDE_OSM_WATER)):
             layer = decoded.get(lname)
             if not layer:
@@ -1507,7 +1547,7 @@ def merge_labels(cands, unit_m, z=None, fixed=()):
         groups.setdefault((c["cat"], "".join(c["name"].split())), []).append(c)
     for (cat, _), members in groups.items():
         for c in members:
-            limit = (LABEL_DEDUP_M if cat == 0 else POI_CATEGORIES[cat]["dedup"]) / unit(c)
+            limit = (LABEL_DEDUP_M if cat == 0 else c.get("dedup", POI_CATEGORIES[cat]["dedup"])) / unit(c)
             c["lines"] = sum(1 for d in members if math.hypot(d["x"] - c["x"], d["y"] - c["y"]) <= limit)
     out.sort(key=lambda c: (c["pri"], -c["lines"] if c["cat"] else 0, c["rank"], c["name"], c["x"], c["y"]))
     kept = []
@@ -1515,7 +1555,7 @@ def merge_labels(cands, unit_m, z=None, fixed=()):
     for c in fixed:
         seen.setdefault((c["cat"], "".join(c["name"].split())), []).append((c["x"], c["y"]))
     for c in out:
-        limit = (LABEL_DEDUP_M if c["cat"] == 0 else POI_CATEGORIES[c["cat"]]["dedup"]) / unit(c)
+        limit = (LABEL_DEDUP_M if c["cat"] == 0 else c.get("dedup", POI_CATEGORIES[c["cat"]]["dedup"])) / unit(c)
         same = seen.setdefault((c["cat"], "".join(c["name"].split())), [])  # 空白の有無の違いは同名とみなす
         if any(math.hypot(x - c["x"], y - c["y"]) <= limit for x, y in same):
             continue
@@ -2110,8 +2150,9 @@ def main(argv=None):
     style = load_style(args.style)
     if args.boundary_levels:
         levels_wanted = [int(v) for v in args.boundary_levels.split(",")]
+        style = [dict(rule) for rule in style if rule.get("name") != "boundary-municipal"]
         for rule in style:
-            if rule.get("layer") == "boundary":
+            if rule.get("name") == "boundary":
                 rule.pop("max_admin_level", None)
                 rule["admin_levels"] = levels_wanted
     wide = None

@@ -224,21 +224,25 @@ def _planetiler(region, tools, work, java_mem, out):
          "--download", f"--area={region['area']}", f"--bounds={region['bbox']}", f"--maxzoom={maxzoom}", *osm,
          f"--download_dir={os.path.join(work, 'sources')}", f"--tmpdir={os.path.join(work, 'tmp')}",
          f"--output={out}", "--force"])
-    if maxzoom >= 14 and not region.get("wide"):
-        add_extra_layers(region, tools, work, java_mem, osm, out)
+    if region.get("wide"):
+        minzoom = min(int(v) for v in region["zooms"].split("-"))
+        add_extra_layers(region, tools, work, java_mem, osm, out, minzoom, maxzoom)
+    elif maxzoom >= 14:
+        add_extra_layers(region, tools, work, java_mem, osm, out, 14, 14)
     return out
 
 
 EXTRA_SCHEMA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extra_labels.yml")
 
 
-def add_extra_layers(region, tools, work, java_mem, osm, out):
-    """OpenMapTiles に無いラベルの元 (SA・PA の点、鉄道の路線名の線。extra_labels.yml) を同じ元データ・範囲の z14 で作り、
-    out の z14 のタイルにレイヤーとしてつなぎ足す。都市の床 (z14 まで焼く地域) だけ。"""
+def add_extra_layers(region, tools, work, java_mem, osm, out, minzoom, maxzoom):
+    """OpenMapTiles に無いラベルの元 (SA・PA の点、鉄道の路線名の線。extra_labels.yml) を同じ元データ・範囲の
+    minzoom〜maxzoom で作り、out の同じタイルにレイヤーとしてつなぎ足す。都市の床は z14 だけ、広域の地図はその地域のズーム
+    (ワールド側 Issue #104)。"""
     extra = out[:-len(".mbtiles")] + ".extra.mbtiles"
     run(["java", f"-Xmx{java_mem}", "-jar", os.path.join(tools, "planetiler.jar"), "generate-custom",
          f"--schema={EXTRA_SCHEMA}", "--download", f"--area={region['area']}", f"--bounds={region['bbox']}",
-         "--minzoom=14", "--maxzoom=14", *osm,
+         f"--minzoom={minzoom}", f"--maxzoom={maxzoom}", *osm,
          f"--download_dir={os.path.join(work, 'sources')}", f"--tmpdir={os.path.join(work, 'tmp')}",
          f"--output={extra}", "--force"])
     n = merge_extra_layers(out, extra)
