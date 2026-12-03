@@ -173,10 +173,15 @@ v3 までは地域ごとに範囲のタイルを全部焼いていたので、�
   ズームごとのディレクトリに中身のハッシュ (SHA-256 の先頭 16 桁) の名前で置きます (`v4/sheets/<z>/`、`v4/bingroups/<z>/`)。
   同じ中身なら同じ URL、焼き直して中身が変われば別の URL です。R2 には無いものだけを上げ、上げるときには消しません
   (古いワールドが読むファイルは残る)。たまった古いファイルは、手動の Actions「R2 の古いタイルを消す」(`r2-prune.yml`、
-  `r2_prune.py`) で消します。残すのは今の床の manifest (`v4/floors/*/manifest.json`) が指すものだけで、既定は数えるだけ
-  (結果は実行の Summary)。delete を付けて動かし直すと消します。**公開中のワールドに焼き込んだ manifest と R2 の床の manifest が
-  同じことを確かめてから消します** (焼き直してワールドをまだ上げていないときに消すと、公開中のワールドが読めなくなる)。
-  前の版のワールドのインスタンスも読めなくなります。地域ごとの置き方 (`v4/<地域>/own/`) で R2 に上げていたものは、どのワールドも読む前に消しました
+  `r2_prune.py`) で消します。残すのは、今の床の manifest (`v4/floors/*/manifest.json`) と、ワールド側のリポジトリ
+  (`kimkim0106/vrchat-osm`) の `Assets/VMT/Sample/manifest_v4_*.json` (ワールドに焼き込んだ床の manifest。入力の world_ref、既定は main)
+  が指すものです。ワールド側の manifest は必ず読み、取れないときや 58 個より少ないとき、指すファイルが R2 に無いときは消さずに止まります
+  (焼き直してワールドをまだ上げていないときに、公開中のワールドが読むファイルを消さないため)。ワールド側の main は公開中のワールドと
+  同じ前提なので、上げたワールドが main と違うときは、その ref を world_ref に入れます。ワールド側は非公開なので、そこを読める
+  トークン (fine-grained で `kimkim0106/vrchat-osm` の Contents: Read-only) を Secrets の `WORLD_REPO_TOKEN` に入れておきます
+  (無いと止まる)。既定は数えるだけ (結果は実行の Summary。
+  ワールドだけが指すファイルの数も出る)。delete を付けて動かし直すと消します。手元から動かすときは `WORLD_REPO_TOKEN=$(gh auth token)` を付けるか、
+  `--world-dir` にワールドの `Assets/VMT/Sample` を渡します。それより前の版のワールドのインスタンスは読めなくなります。地域ごとの置き方 (`v4/<地域>/own/`) で R2 に上げていたものは、どのワールドも読む前に消しました
   (`r2_upload.py --delete-legacy v4`)。
 - 床が読む manifest (`v4/floors/<地域>/manifest.json`) は配るときに作ります。範囲のタイルを全部並べ、シートとまとめた .bin は
   絶対 URL で指します (`binGroupBase` は空)。床の manifest と region.json は毎回上げ直します (`r2_upload.py`)。

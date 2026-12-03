@@ -4,13 +4,21 @@
 v4 のシートとまとめた .bin は中身のハッシュの名前で置き (v4/sheets/<z>/<ハッシュ>.png|.bin、v4/bingroups/<z>/<ハッシュ>.bin)、
 r2_upload.py は消さないので、焼き直すたびに前のファイルが R2 に残る。これを消す。
 
-残すもの: R2 の v4/floors/<地域>/manifest.json (配っている今の床) がどれか 1 つでも指すファイル。
+残すもの: 次のどれかが指すファイル。
+  - R2 の v4/floors/<地域>/manifest.json (配っている今の床)
+  - ワールド側のリポジトリ (kimkim0106/vrchat-osm) の Assets/VMT/Sample/manifest_v4_*.json (ワールドに焼き込んだ床の manifest。
+    既定は main。--world-ref で選ぶ。手元の写しを --world-dir で渡してもよい)。必ず読み、取れないときや
+    58 個より少ないときは消さずに止める。ワールド側は非公開なので、GitHub から取るには読めるトークンを
+    環境変数 WORLD_REPO_TOKEN (無ければ GITHUB_TOKEN) に入れる (手元なら WORLD_REPO_TOKEN=$(gh auth token))
+  - --keep に渡したファイル
 消すもの: v4/sheets/・v4/bingroups/ の下のそれ以外のファイルと、--old-dists に書いた版のディレクトリ (例 v2/。どのワールドも読まない)。
 古いワールド (前の manifest を焼き込んだもの) のインスタンスは、消したファイルを読めなくなる (Pages も最新だけ)。
 
-**ワールドに焼き込んだ manifest と R2 の床の manifest が同じことを確かめてから消す**。焼き直したがワールドをまだ上げていない
-(R2 の床の manifest の方が新しい) ときに消すと、公開中のワールドが読むファイルが消える。--keep に、ワールドの manifest
-(または URL / キーを 1 行ずつ書いたファイル) を渡すと、それが指すものも残す。
+焼き直したがワールドをまだ上げていない (R2 の床の manifest の方が新しい) ときに、R2 の床の manifest だけで残すものを決めると、
+公開中のワールドが読むファイルが消える。そこでワールド側の manifest_v4_*.json も必ず読んで残す。ワールド側の main は
+公開中のワールドと同じ前提 (新しい床で作り直したワールドは、上げてから main に入れる)。上げたワールドが main と違うときは、
+その ref を --world-ref に渡す。それより古いワールドのインスタンスが読むものは残らない。
+--keep に、ほかの manifest (または URL / キーを 1 行ずつ書いたファイル) を渡すと、それが指すものも残す。
 
 既定は消さずに数えるだけ。--delete で消す。pages.yml と同時に動かさない (上げたばかりのシートを、床の manifest を
 上げる前に消さないため。r2-prune.yml は pages.yml と同じ concurrency の group にしてある)。
@@ -20,20 +28,32 @@ aws CLI (S3 互換 API) を使う。環境変数は r2_upload.py と同じ: R2_A
   python r2_prune.py                         # 消すものを数えるだけ
   python r2_prune.py --old-dists v2          # v2/ も数える
   python r2_prune.py --old-dists v2 --delete # 消す
+  python r2_prune.py --world-ref v1.2         # ワールド側の v1.2 の manifest を残す (既定は main)
+  python r2_prune.py --world-dir ../vrchat-osm/Assets/VMT/Sample  # 手元のワールドの manifest を残す
 """
 import argparse
 import gzip
+import hashlib
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 DIST = "v4"
 STORE = ("sheets", "bingroups")
 FLOORS = "floors"
 MIN_FLOORS = 58      # 床の manifest がこれより少なければ止める (一覧の取り違えで残すものを減らさないため)
+WORLD_REPO = "kimkim0106/vrchat-osm"
+WORLD_SAMPLE = "Assets/VMT/Sample"
+WORLD_MANIFEST = re.compile(r"manifest_v4_.+\.json")
+MIN_WORLD_FLOORS = 58  # ワールドに焼き込んだ床の manifest がこれより少なければ止める
 DELETE_BATCH = 1000  # DeleteObjects の 1 回の上限
 # manifest の中の URL をバケットのキーに直す (R2 と、同じファイルを置く Pages の予備)
 URL_KEY = re.compile(r'https?://(?:tiles\.kimkim0106\.net|kimkim0106\.github\.io/vrchat-osm-tiles)/([^"\s]+)')
@@ -84,6 +104,82 @@ def keys_in(text):
     return out
 
 
+def github_get(path, raw=False):
+    """GitHub の API (https://api.github.com/<path>) の中身 (バイト列)。raw ならファイルの中身そのものを返させる。
+    ワールド側のリポジトリは非公開なので、WORLD_REPO_TOKEN (無ければ GITHUB_TOKEN) を付ける。"""
+    req = urllib.request.Request(f"https://api.github.com/{path}", headers={
+        "User-Agent": "vrchat-osm-tiles-r2-prune",
+        "Accept": "application/vnd.github.raw" if raw else "application/vnd.github+json"})
+    token = os.environ.get("WORLD_REPO_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    for attempt in range(4):  # 途中で切れることがあるので取り直す (404 などはすぐ止める)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.read()
+        except urllib.error.HTTPError:
+            raise
+        except (OSError, http.client.HTTPException) as e:
+            if attempt == 3:
+                raise
+            print(f"取り直す ({e})", flush=True)
+            time.sleep(2 * (attempt + 1))
+
+
+def world_manifests_remote(repo, ref):
+    """GitHub のワールド側のリポジトリの ref にある manifest_v4_*.json を {名前: 中身} で返す。
+    一覧は git の木 (contents の一覧より小さい) で取り、中身は git の blob の SHA-1 で欠けていないことを確かめる。"""
+    q = urllib.parse.quote
+    print(f"ワールドの manifest を取る: {repo} の {ref} の {WORLD_SAMPLE}", flush=True)
+    tree = json.loads(github_get(f"repos/{repo}/git/trees/{q(ref + ':' + WORLD_SAMPLE, safe='')}"))
+    if tree.get("truncated"):
+        raise RuntimeError("木の一覧が途中で切れている")
+    out = {}
+    for e in tree["tree"]:
+        if e.get("type") != "blob" or not WORLD_MANIFEST.fullmatch(e["path"]):
+            continue
+        for attempt in range(4):
+            data = github_get(f"repos/{repo}/git/blobs/{e['sha']}", raw=True)
+            if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() == e["sha"]:
+                break
+            print(f"{e['path']} の中身が合わないので取り直す ({len(data)} / {e.get('size')} バイト)", flush=True)
+        else:
+            raise RuntimeError(f"{e['path']} を欠けずに取れなかった")
+        out[e["path"]] = data.decode("utf-8")
+    return out
+
+
+def world_manifests_local(path):
+    """手元のディレクトリ (ワールドの Assets/VMT/Sample の写し) の manifest_v4_*.json を {名前: 中身} で返す。"""
+    out = {}
+    for name in sorted(os.listdir(path)):
+        if WORLD_MANIFEST.fullmatch(name):
+            with open(os.path.join(path, name), encoding="utf-8") as f:
+                out[name] = f.read()
+    return out
+
+
+def world_keep(args):
+    """ワールドに焼き込んだ床の manifest が指すファイル。取れない・足りないときは止める。"""
+    where = args.world_dir or f"{args.world_repo}@{args.world_ref}"
+    try:
+        manifests = world_manifests_local(args.world_dir) if args.world_dir else \
+            world_manifests_remote(args.world_repo, args.world_ref)
+    except Exception as e:  # 取れなければ、残すものが分からないので消さない
+        hint = "" if args.world_dir else " (非公開のリポジトリなので、404 ならトークン WORLD_REPO_TOKEN が無いか読めない)"
+        sys.exit(f"ワールドの manifest ({where}) を取れなかった: {e}{hint}。消さずに止める")
+    if len(manifests) < MIN_WORLD_FLOORS:
+        sys.exit(f"ワールドの manifest ({where}) が {len(manifests)} 個しか無い ({MIN_WORLD_FLOORS} 個以上のはず)。消さずに止める")
+    keep = set()
+    for name, text in sorted(manifests.items()):
+        refs = keys_in(text)
+        if not refs:
+            sys.exit(f"ワールドの {name} がシートを 1 つも指していない。消さずに止める")
+        keep |= refs
+    print(f"ワールドの manifest {len(manifests)} 個 ({where}) が指すファイル: {len(keep)} 個", flush=True)
+    return keep, len(manifests), where
+
+
 def gb(n):
     return f"{n / 1e9:.2f} GB"
 
@@ -108,6 +204,9 @@ def main():
     ap = argparse.ArgumentParser(description="R2 の v4 の古いシートとまとめた .bin を消す")
     ap.add_argument("--delete", action="store_true", help="本当に消す (無ければ数えるだけ)")
     ap.add_argument("--old-dists", default="", help="丸ごと消す版 (空白かカンマ区切り。例 v2)")
+    ap.add_argument("--world-repo", default=WORLD_REPO, help=f"ワールド側のリポジトリ (既定 {WORLD_REPO})")
+    ap.add_argument("--world-ref", default="main", help="ワールド側のブランチ・タグ・コミット (既定 main)")
+    ap.add_argument("--world-dir", default="", help=f"GitHub から取らずに、手元のこのディレクトリ ({WORLD_SAMPLE} の写し) の manifest_v4_*.json を読む")
     ap.add_argument("--keep", nargs="*", default=[], help="これが指すものも残す (manifest か、URL / キーを 1 行ずつ書いたファイル)")
     args = ap.parse_args()
     for k in ("R2_ACCOUNT_ID", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "R2_BUCKET"):
@@ -119,8 +218,11 @@ def main():
         if d in (DIST, "terrain") or "/" in d or not re.fullmatch(r"v\d+", d):
             sys.exit(f"--old-dists に {d} は指定できない (v2 のような、今は配っていない版だけ)")
 
+    # 残すもの (1): 公開中のワールドに焼き込んだ床の manifest が指すファイル。R2 に触る前に取る
+    world, world_count, world_where = world_keep(args)
+
     with tempfile.TemporaryDirectory() as tmp:
-        # 残すもの: 今の床の manifest が指すファイル
+        # 残すもの (2): 今の床の manifest が指すファイル
         floors = sorted(k for k in list_objects(bucket, f"{DIST}/{FLOORS}/") if k.endswith("/manifest.json"))
         if len(floors) < MIN_FLOORS:
             sys.exit(f"床の manifest が {len(floors)} 個しか無い ({MIN_FLOORS} 個以上のはず)。消さずに止める")
@@ -131,6 +233,10 @@ def main():
                 sys.exit(f"{key} がシートを 1 つも指していない。消さずに止める")
             keep |= refs
         print(f"床の manifest {len(floors)} 個が指すファイル: {len(keep)} 個", flush=True)
+        world_only = world - keep
+        print(f"ワールドの manifest が指すもののうち、床の manifest に無いもの: {len(world_only)} 個"
+              f"{' (ワールドは今の床と同じ)' if not world_only else ' (焼き直した後、まだワールドを上げていない)'}", flush=True)
+        keep |= world
         for path in args.keep:
             with open(path, encoding="utf-8") as f:
                 refs = keys_in(f.read())
@@ -165,7 +271,9 @@ def main():
             with open(summary, "a", encoding="utf-8") as f:
                 f.write(f"| | 個数 | 大きさ |\n|---|---|---|\n"
                         f"| R2 の {DIST} | {len(have)} | {gb(sum(have.values()))} |\n"
-                        f"| 残す (床の manifest {len(floors)} 個が指す) | {len(keep)} | {gb(kept)} |\n"
+                        f"| 残す (床の manifest {len(floors)} 個と、ワールド {world_where} の manifest {world_count} 個が指す) "
+                        f"| {len(keep)} | {gb(kept)} |\n"
+                        f"| うちワールドだけが指す | {len(world_only)} | |\n"
                         f"| 消す{' (' + ', '.join(d + '/' for d in old_dists) + ' を含む)' if old_dists else ''} "
                         f"| {len(doomed)} | {gb(sum(doomed.values()))} |\n\n"
                         f"{'消した' if args.delete else '数えただけ (消していない)'}\n")
