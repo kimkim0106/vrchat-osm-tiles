@@ -3,9 +3,10 @@ name: R2 の古いタイルを消す
 # v4 のシートとまとめた .bin は中身のハッシュの名前で R2 に置き、焼き直しても前のファイルを消さない (r2_upload.py)。
 # そのうち、今の床の manifest (R2 の v4/floors/*/manifest.json) が指さないものを消す (r2_prune.py の冒頭)。
 # 手動でだけ動かす。既定は数えるだけで、結果は実行の Summary に出る。確かめてから delete を付けて動かし直す。
-# ワールド側のリポジトリ (kimkim0106/vrchat-osm) の world_ref にある manifest_v4_*.json (ワールドに焼き込んだ床の manifest) が
-# 指すものも必ず残す (焼き直してワールドをまだ上げていないときに、公開中のワールドが読むファイルを消さないため)。
-# 取れないときや 58 個より少ないときは消さずに止まる。上げたワールドが main と違うときは、その ref を world_ref に入れる。
+# ワールド側のリポジトリ (kimkim0106/vrchat-osm) の manifest_v4_*.json (ワールドに焼き込んだ床の manifest) が指すものも必ず残す
+# (焼き直してワールドをまだ上げていないときに、公開中のワールドが読むファイルを消さないため)。ワールド側は上げる前でも main に
+# マージするので、既定では版のタグ (v1.2 など) の新しい 2 つの時点のものを残す。**ワールドを上げたら、そのビルドのコミットに版の
+# タグを付ける**。取れないとき・タグが無いとき・58 個より少ないときは消さずに止まる。
 # ワールド側は非公開なので、そこを読めるトークン (fine-grained で kimkim0106/vrchat-osm の Contents: Read-only) を
 # Secrets の WORLD_REPO_TOKEN に入れておく (無いと 404 で止まる)。
 
@@ -21,10 +22,14 @@ on:
         description: "丸ごと消す、配っていない版 (カンマ区切り。例 v2。空なら v4 の古いファイルだけ)"
         required: false
         default: ""
-      world_ref:
-        description: "残すワールドの manifest を読む、kimkim0106/vrchat-osm のブランチ・タグ・コミット (公開中のワールドと同じもの)"
+      world_tags:
+        description: "残すワールドの版のタグの数 (kimkim0106/vrchat-osm の v1.2 などの新しい順)"
         required: false
-        default: main
+        default: "2"
+      world_ref:
+        description: "版のタグの代わりに残す、kimkim0106/vrchat-osm のブランチ・タグ・コミット (カンマ区切り。空ならタグ)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -57,10 +62,11 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
           DELETE: ${{ inputs.delete }}
           OLD_DISTS: ${{ inputs.old_dists }}
+          WORLD_TAGS: ${{ inputs.world_tags }}
           WORLD_REF: ${{ inputs.world_ref }}
           WORLD_REPO_TOKEN: ${{ secrets.WORLD_REPO_TOKEN }}
         run: |
           set -euo pipefail
-          args=(--old-dists "$OLD_DISTS" --world-ref "${WORLD_REF:-main}")
+          args=(--old-dists "$OLD_DISTS" --world-tags "${WORLD_TAGS:-2}" --world-ref "$WORLD_REF")
           if [ "$DELETE" = "true" ]; then args+=(--delete); fi
           python r2_prune.py "${args[@]}"

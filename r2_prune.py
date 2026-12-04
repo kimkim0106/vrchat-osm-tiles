@@ -6,18 +6,19 @@ r2_upload.py は消さないので、焼き直すたびに前のファイルが 
 
 残すもの: 次のどれかが指すファイル。
   - R2 の v4/floors/<地域>/manifest.json (配っている今の床)
-  - ワールド側のリポジトリ (kimkim0106/vrchat-osm) の Assets/VMT/Sample/manifest_v4_*.json (ワールドに焼き込んだ床の manifest。
-    既定は main。--world-ref で選ぶ。手元の写しを --world-dir で渡してもよい)。必ず読み、取れないときや
-    58 個より少ないときは消さずに止める。ワールド側は非公開なので、GitHub から取るには読めるトークンを
+  - ワールド側のリポジトリ (kimkim0106/vrchat-osm) の Assets/VMT/Sample/manifest_v4_*.json (ワールドに焼き込んだ床の manifest)。
+    既定は、版のタグ (v1.2 のような名前) のうち新しいもの --world-tags 個 (既定 2。今の版と、まだインスタンスが残る前の版) の時点のもの。
+    --world-ref で ref を直接選ぶ (カンマ区切りで複数)。手元の写しを --world-dir で渡してもよい。
+    必ず読み、取れないとき・版のタグが無いとき・どれかの ref で 58 個より少ないときは消さずに止める。ワールド側は非公開なので、GitHub から取るには読めるトークンを
     環境変数 WORLD_REPO_TOKEN (無ければ GITHUB_TOKEN) に入れる (手元なら WORLD_REPO_TOKEN=$(gh auth token))
   - --keep に渡したファイル
 消すもの: v4/sheets/・v4/bingroups/ の下のそれ以外のファイルと、--old-dists に書いた版のディレクトリ (例 v2/。どのワールドも読まない)。
 古いワールド (前の manifest を焼き込んだもの) のインスタンスは、消したファイルを読めなくなる (Pages も最新だけ)。
 
 焼き直したがワールドをまだ上げていない (R2 の床の manifest の方が新しい) ときに、R2 の床の manifest だけで残すものを決めると、
-公開中のワールドが読むファイルが消える。そこでワールド側の manifest_v4_*.json も必ず読んで残す。ワールド側の main は
-公開中のワールドと同じ前提 (新しい床で作り直したワールドは、上げてから main に入れる)。上げたワールドが main と違うときは、
-その ref を --world-ref に渡す。それより古いワールドのインスタンスが読むものは残らない。
+公開中のワールドが読むファイルが消える。そこでワールド側の manifest_v4_*.json も必ず読んで残す。ワールド側は上げる前でも
+main にマージするので、main ではなく版のタグを見る。**ワールドを上げたら、そのビルドのコミットに版のタグを付ける**
+(付け忘れると、公開中のワールドが読むファイルが消えうる)。残す版のタグより古いワールドのインスタンスが読むものは残らない。
 --keep に、ほかの manifest (または URL / キーを 1 行ずつ書いたファイル) を渡すと、それが指すものも残す。
 
 既定は消さずに数えるだけ。--delete で消す。pages.yml と同時に動かさない (上げたばかりのシートを、床の manifest を
@@ -28,7 +29,8 @@ aws CLI (S3 互換 API) を使う。環境変数は r2_upload.py と同じ: R2_A
   python r2_prune.py                         # 消すものを数えるだけ
   python r2_prune.py --old-dists v2          # v2/ も数える
   python r2_prune.py --old-dists v2 --delete # 消す
-  python r2_prune.py --world-ref v1.2         # ワールド側の v1.2 の manifest を残す (既定は main)
+  python r2_prune.py --world-tags 3           # ワールド側の版のタグの新しい 3 つの manifest を残す (既定 2)
+  python r2_prune.py --world-ref v1.2,main    # ワールド側の v1.2 と main の manifest を残す (タグの代わりに)
   python r2_prune.py --world-dir ../vrchat-osm/Assets/VMT/Sample  # 手元のワールドの manifest を残す
 """
 import argparse
@@ -53,6 +55,7 @@ MIN_FLOORS = 58      # 床の manifest がこれより少なければ止める (
 WORLD_REPO = "kimkim0106/vrchat-osm"
 WORLD_SAMPLE = "Assets/VMT/Sample"
 WORLD_MANIFEST = re.compile(r"manifest_v4_.+\.json")
+VERSION_TAG = re.compile(r"v(\d+(?:\.\d+)*)")  # ワールドを上げたときに付ける版のタグ
 MIN_WORLD_FLOORS = 58  # ワールドに焼き込んだ床の manifest がこれより少なければ止める
 DELETE_BATCH = 1000  # DeleteObjects の 1 回の上限
 # manifest の中の URL をバケットのキーに直す (R2 と、同じファイルを置く Pages の予備)
@@ -159,12 +162,25 @@ def world_manifests_local(path):
     return out
 
 
-def world_keep(args):
-    """ワールドに焼き込んだ床の manifest が指すファイル。取れない・足りないときは止める。"""
-    where = args.world_dir or f"{args.world_repo}@{args.world_ref}"
+def world_version_tags(repo, count):
+    """ワールド側のリポジトリの版のタグ (v1.2 など) のうち、版の番号の新しい順に count 個。"""
+    tags = []
+    for page in range(1, 11):
+        rows = json.loads(github_get(f"repos/{repo}/tags?per_page=100&page={page}"))
+        tags += [r["name"] for r in rows]
+        if len(rows) < 100:
+            break
+    versions = [(tuple(int(x) for x in m.group(1).split(".")), t)
+                for t in tags if (m := VERSION_TAG.fullmatch(t))]
+    return [t for _, t in sorted(versions, reverse=True)[:count]]
+
+
+def world_keep_one(args, ref):
+    """1 つの ref (か --world-dir) の床の manifest が指すファイル。取れない・足りないときは止める。"""
+    where = args.world_dir or f"{args.world_repo}@{ref}"
     try:
         manifests = world_manifests_local(args.world_dir) if args.world_dir else \
-            world_manifests_remote(args.world_repo, args.world_ref)
+            world_manifests_remote(args.world_repo, ref)
     except Exception as e:  # 取れなければ、残すものが分からないので消さない
         hint = "" if args.world_dir else " (非公開のリポジトリなので、404 ならトークン WORLD_REPO_TOKEN が無いか読めない)"
         sys.exit(f"ワールドの manifest ({where}) を取れなかった: {e}{hint}。消さずに止める")
@@ -174,10 +190,33 @@ def world_keep(args):
     for name, text in sorted(manifests.items()):
         refs = keys_in(text)
         if not refs:
-            sys.exit(f"ワールドの {name} がシートを 1 つも指していない。消さずに止める")
+            sys.exit(f"ワールドの {name} ({where}) がシートを 1 つも指していない。消さずに止める")
         keep |= refs
     print(f"ワールドの manifest {len(manifests)} 個 ({where}) が指すファイル: {len(keep)} 個", flush=True)
-    return keep, len(manifests), where
+    return keep, where
+
+
+def world_keep(args):
+    """ワールドに焼き込んだ床の manifest (版のタグ、--world-ref、--world-dir) が指すファイル。"""
+    if args.world_dir:
+        refs = [""]
+    elif args.world_ref:
+        refs = [r for r in args.world_ref.replace(",", " ").split()]
+    else:
+        try:
+            refs = world_version_tags(args.world_repo, args.world_tags)
+        except Exception as e:
+            sys.exit(f"ワールド ({args.world_repo}) のタグを取れなかった: {e}。消さずに止める")
+        if not refs:
+            sys.exit(f"ワールド ({args.world_repo}) に版のタグ (v1.2 など) が無い。上げたビルドのコミットに付けてから動かす。消さずに止める")
+        print(f"残すワールドの版のタグ: {', '.join(refs)}", flush=True)
+    keep, wheres = set(), []
+    for ref in refs:
+        k, where = world_keep_one(args, ref)
+        keep |= k
+        wheres.append(where)
+    print(f"ワールドの manifest ({len(refs)} つの版) が指すファイル: {len(keep)} 個", flush=True)
+    return keep, ", ".join(wheres)
 
 
 def gb(n):
@@ -205,7 +244,8 @@ def main():
     ap.add_argument("--delete", action="store_true", help="本当に消す (無ければ数えるだけ)")
     ap.add_argument("--old-dists", default="", help="丸ごと消す版 (空白かカンマ区切り。例 v2)")
     ap.add_argument("--world-repo", default=WORLD_REPO, help=f"ワールド側のリポジトリ (既定 {WORLD_REPO})")
-    ap.add_argument("--world-ref", default="main", help="ワールド側のブランチ・タグ・コミット (既定 main)")
+    ap.add_argument("--world-tags", type=int, default=2, help="残すワールドの版のタグの数 (新しい順。既定 2)")
+    ap.add_argument("--world-ref", default="", help="版のタグの代わりに、このブランチ・タグ・コミット (カンマ区切りで複数) の manifest を残す")
     ap.add_argument("--world-dir", default="", help=f"GitHub から取らずに、手元のこのディレクトリ ({WORLD_SAMPLE} の写し) の manifest_v4_*.json を読む")
     ap.add_argument("--keep", nargs="*", default=[], help="これが指すものも残す (manifest か、URL / キーを 1 行ずつ書いたファイル)")
     args = ap.parse_args()
@@ -219,7 +259,9 @@ def main():
             sys.exit(f"--old-dists に {d} は指定できない (v2 のような、今は配っていない版だけ)")
 
     # 残すもの (1): 公開中のワールドに焼き込んだ床の manifest が指すファイル。R2 に触る前に取る
-    world, world_count, world_where = world_keep(args)
+    if args.world_tags < 1:
+        sys.exit("--world-tags は 1 以上")
+    world, world_where = world_keep(args)
 
     with tempfile.TemporaryDirectory() as tmp:
         # 残すもの (2): 今の床の manifest が指すファイル
@@ -235,7 +277,7 @@ def main():
         print(f"床の manifest {len(floors)} 個が指すファイル: {len(keep)} 個", flush=True)
         world_only = world - keep
         print(f"ワールドの manifest が指すもののうち、床の manifest に無いもの: {len(world_only)} 個"
-              f"{' (ワールドは今の床と同じ)' if not world_only else ' (焼き直した後、まだワールドを上げていない)'}", flush=True)
+              f"{' (ワールドは今の床と同じ)' if not world_only else ' (焼き直す前の床を読むワールドの分。消さずに残す)'}", flush=True)
         keep |= world
         for path in args.keep:
             with open(path, encoding="utf-8") as f:
@@ -271,7 +313,7 @@ def main():
             with open(summary, "a", encoding="utf-8") as f:
                 f.write(f"| | 個数 | 大きさ |\n|---|---|---|\n"
                         f"| R2 の {DIST} | {len(have)} | {gb(sum(have.values()))} |\n"
-                        f"| 残す (床の manifest {len(floors)} 個と、ワールド {world_where} の manifest {world_count} 個が指す) "
+                        f"| 残す (床の manifest {len(floors)} 個と、ワールド {world_where} の manifest が指す) "
                         f"| {len(keep)} | {gb(kept)} |\n"
                         f"| うちワールドだけが指す | {len(world_only)} | |\n"
                         f"| 消す{' (' + ', '.join(d + '/' for d in old_dists) + ' を含む)' if old_dists else ''} "
