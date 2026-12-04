@@ -199,10 +199,11 @@ def world_keep_one(args, ref):
 
 def world_keep(args):
     """ワールドに焼き込んだ床の manifest (版のタグ、--world-ref、--world-dir) が指すファイル。"""
+    named = args.world_ref.replace(",", " ").split()  # 空白やカンマだけなら空 = 版のタグを使う
     if args.world_dir:
         refs = [""]
-    elif args.world_ref:
-        refs = [r for r in args.world_ref.replace(",", " ").split()]
+    elif named:
+        refs = named
     else:
         try:
             refs = world_version_tags(args.world_repo, args.world_tags)
@@ -211,10 +212,12 @@ def world_keep(args):
         if not refs:
             sys.exit(f"ワールド ({args.world_repo}) に版のタグ (v1.2 など) が無い。上げたビルドのコミットに付けてから動かす。消さずに止める")
         print(f"残すワールドの版のタグ: {', '.join(refs)}", flush=True)
+    if not refs:  # ここに来ることは無いはずだが、何も読まずに進まない
+        sys.exit("残すワールドの ref が 1 つも無い。消さずに止める")
     keep, wheres, older = set(), [], set()
     for i, ref in enumerate(refs):
         k, where = world_keep_one(args, ref)
-        if i > 0 and not args.world_ref and not args.world_dir:
+        if i > 0 and not named and not args.world_dir:
             older |= k   # いちばん新しいタグより前の版
         keep |= k
         wheres.append(where)
