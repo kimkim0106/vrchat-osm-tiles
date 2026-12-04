@@ -214,17 +214,16 @@ def world_keep(args):
         print(f"残すワールドの版のタグ: {', '.join(refs)}", flush=True)
     if not refs:  # ここに来ることは無いはずだが、何も読まずに進まない
         sys.exit("残すワールドの ref が 1 つも無い。消さずに止める")
-    keep, wheres, older = set(), [], set()
+    keep, wheres, newest = set(), [], set()
     for i, ref in enumerate(refs):
         k, where = world_keep_one(args, ref)
-        if i > 0 and not named and not args.world_dir:
-            older |= k   # いちばん新しいタグより前の版
+        if i == 0 or named or args.world_dir:
+            newest |= k   # いちばん新しいタグ (--world-ref で選んだものは全部) が指すもの。R2 に無ければ止める
         keep |= k
         wheres.append(where)
     print(f"ワールドの manifest ({len(refs)} つの版) が指すファイル: {len(keep)} 個", flush=True)
     # 前の版のタグだけが指すもの。もう R2 に無くても止めない (前に消し終わっている)
-    first = keep - older if older else keep
-    return keep, ", ".join(wheres), older - first
+    return keep, ", ".join(wheres), keep - newest
 
 
 def gb(n):
