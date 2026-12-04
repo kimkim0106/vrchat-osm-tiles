@@ -282,6 +282,7 @@ def main():
                 sys.exit(f"{key} がシートを 1 つも指していない。消さずに止める")
             keep |= refs
         print(f"床の manifest {len(floors)} 個が指すファイル: {len(keep)} 個", flush=True)
+        required = set(keep)   # R2 に無ければ止めるもの: 今の床、いちばん新しいワールドの版、--keep
         world_only = world - keep
         print(f"ワールドの manifest が指すもののうち、床の manifest に無いもの: {len(world_only)} 個"
               f"{' (ワールドは今の床と同じ)' if not world_only else ' (焼き直す前の床を読むワールドの分。消さずに残す)'}", flush=True)
@@ -291,14 +292,16 @@ def main():
                 refs = keys_in(f.read())
             print(f"{path} が指すファイル: {len(refs)} 個 (床の manifest に無いもの {len(refs - keep)} 個)", flush=True)
             keep |= refs
+            required |= refs
+        exempt = world_older_only - required   # 前の版のタグだけが指すもの。もう R2 に無くても止めない
 
         have = {}
         for kind in STORE:
             have.update(list_objects(bucket, f"{DIST}/{kind}/"))
-        gone_older = sorted((keep - set(have)) & world_older_only)
+        gone_older = sorted((keep - set(have)) & exempt)
         if gone_older:
             print(f"前の版のタグだけが指すもののうち {len(gone_older)} 個は R2 にもう無い (前に消した。止めない)", flush=True)
-        missing = sorted(keep - set(have) - world_older_only)
+        missing = sorted(keep - set(have) - exempt)
         if missing:
             # 残すはずのものが無いのは、一覧の取り違えか上げ損ね。どちらにしても消す前に人が見る
             for k in missing[:20]:
