@@ -229,6 +229,7 @@ _ROAD_NUMBER_REF = re.compile(r"^[0-9]{1,3}$")
 _URBAN_EXPRESSWAYS = ("首都高速", "阪神高速", "名古屋高速", "福岡高速", "北九州高速", "広島高速", "京都高速")
 _ROAD_NAME_SUFFIX = ("道路", "自動車道", "線", "バイパス", "道")  # 路線の名前らしい終わり (出入口のランプの「錦糸町」「和光IC」などと分ける)
 POI_MAX_CHARS = 16  # これより長い名前の POI は載せない
+STATION_MAX_CHARS = 24  # 駅 (「駅」を足した後) の字数の上限。富山の「トヨタモビリティ富山 Gスクエア五福前駅」(21 字) など、長い駅名も載せる
 _POI_SKIP_SUFFIX = ("交番", "駐在所")  # 数が多く、観光の役に立たない
 _POI_SIGHT = {"attraction", "museum", "zoo", "aquarium", "theme_park", "castle", "monument", "viewpoint"}
 _POI_PUBLIC = {"town_hall", "police", "fire_station",
@@ -243,7 +244,8 @@ def poi_category(props):
     """poi レイヤーの地物の種類 (POI_CATEGORIES の番号)。載せないものは None。"""
     cls, sub = props.get("class"), props.get("subclass")
     if cls == "railway":
-        return 1 if sub in ("station", "subway", "halt", None) else None
+        # tram_stop = 路面電車の停留場 (富山の市内電車、都電荒川線など。以前は拾っておらず、停留場の名前が出なかった)。名前には駅と同じく「駅」を付ける
+        return 1 if sub in ("station", "subway", "halt", "tram_stop", None) else None
     if cls in _POI_SIGHT or (cls == "art_gallery" and sub == "museum"):
         return 2
     if cls == "place_of_worship":
@@ -264,6 +266,19 @@ def poi_category(props):
     return None
 
 
+def _general_urban_expressway(props, net, cls):
+    """都市高速の名前 (_URBAN_EXPRESSWAYS) で、一般道の扱いの道路か。阪神高速 32 号新神戸トンネルは OSM の本線が
+    highway=primary、路線のリレーションの network が "network=JP:city:Kobe" (壊れた値。もとは神戸市の有料道路) で、
+    実物の看板も一般道の青い都市高速の形。路線網が国道・都道府県道・NEXCO・「〜高速」のものと、路線網の無い motorway は除く
+    (ふつうの都市高速。ランプの名前が「箕谷出口」でも路線の名前 (route_1_name) で見る)。"""
+    names = (props.get("name") or "", props.get("route_1_name") or "")
+    if not any(n.startswith(u) for n in names for u in _URBAN_EXPRESSWAYS):
+        return False
+    if net.startswith(("JP:national", "JP:prefectural", "JP:E")) or "高速" in net:
+        return False
+    return cls != "motorway" or bool(net)
+
+
 def road_category(props):
     """transportation_name レイヤーの線の道路番号の (種類, 番号, 看板の形)。載せないものは None。
     路線網 (route_1_network) があればそれで決め、無ければ class で決める (日本の OSM では trunk = 国道、primary = 主要地方道、
@@ -278,6 +293,13 @@ def road_category(props):
     ref = refs[0]
     net = props.get("route_1_network") or ""
     cls = props.get("class")
+    if cls not in ("motorway", "trunk", "primary", "secondary"):
+        return None  # 区道の番号 (tertiary の "L98" など) や、建設中の道路
+    if _general_urban_expressway(props, net, cls):
+        # 一般道の都市高速 (阪神高速 32 号新神戸トンネル)。実物は都市高速と同じ下が丸い形で、地が一般道の青。
+        # 色は種類で決まるので、国道 (10、青) の種類に形 3 を付ける
+        ref = next((r for r in refs if _ROAD_EXPRESSWAY_REF.match(r)), None)
+        return (10, ref, 3) if ref else None
     if net == "JP:national":
         cat = 10
     elif net.startswith("JP:prefectural"):
@@ -292,8 +314,6 @@ def road_category(props):
         return None
     if cat == 9:
         ref = next((r for r in refs if r.startswith("E")), ref)
-    if cls not in ("motorway", "trunk", "primary", "secondary"):
-        return None  # 区道の番号 (tertiary の "L98" など) や、建設中の道路
     if not (_ROAD_EXPRESSWAY_REF if cat == 9 else _ROAD_NUMBER_REF).match(ref):
         return None
     shape = ROAD_DEFAULT_PLATE[cat]
@@ -1063,6 +1083,41 @@ def _unit_m(z, lat):
     return 40075016.686 * math.cos(math.radians(lat)) / (1 << z) / EXTENT
 
 
+_TRAILING_NOTE = re.compile(r"\s*[（(][^（）()]*[）)]\s*$")
+
+
+def poi_label_name(props, name, cat, lang):
+    """POI のラベルの文字列 (駅は「駅」/ " Sta." を足したもの)。字数の上限を超えるなら、末尾の括弧書きを落とした名前、
+    元の名前 (name)、その括弧書きを落とした名前の順に試し、どれも長ければ None。
+    (OSM の市民広場駅は name:ja が「市民広場（コンベンションセンター）」で、「駅」を足すと 19 字になって載らなかった。
+    上限に収まる名前 (「医療センター(市民病院前)駅」15 字) は括弧書きも残す)
+    駅は、ほかの POI と同じ上限 (POI_MAX_CHARS) でどれも収まらないときだけ STATION_MAX_CHARS まで許す
+    (「市民広場駅」は括弧書きを落として 16 字に収め、富山の「トヨタモビリティ富山 Gスクエア五福前駅」(21 字) は長いまま載せる)。"""
+    tries = [name, _TRAILING_NOTE.sub("", name)]
+    local = props.get("name")
+    if isinstance(local, str) and lang != "en":
+        local = clean_label(local)
+        tries += [local, _TRAILING_NOTE.sub("", local)]
+    names = []
+    for n in tries:
+        if not n:
+            continue
+        # 「大塚駅前」「王子駅前」(都電の停留場) は「駅」を足すと「大塚駅前駅」になるので足さない
+        if cat == 1 and lang == "ja" and not n.endswith(("駅", "駅前")):
+            n += "駅"
+        if cat == 1 and lang == "en" and not n.endswith(("Station", "Sta.")):
+            n += " Sta."
+        names.append(n)
+    for limit in ((POI_MAX_CHARS, STATION_MAX_CHARS) if cat == 1 else (POI_MAX_CHARS,)):
+        # 英字は幅が全角の半分ほどなので、字数の上限を倍にする (載せる POI の数を日本語とそろえる)
+        if lang == "en":
+            limit *= 2
+        for n in names:
+            if len(n) <= limit:
+                return n
+    return None
+
+
 def label_candidates(db, z, tiles):
     """ズーム z の全タイルから地名と POI の候補を集める。座標はズーム z 全体でのタイル単位 (タイル x * 4096 + タイル内 x)。"""
     lang = LABEL_CONFIG["lang"]
@@ -1107,13 +1162,8 @@ def label_candidates(db, z, tiles):
                     if cat is None:
                         continue
                     pc = POI_CATEGORIES[cat]
-                    if cat == 1 and lang == "ja" and not name.endswith("駅"):
-                        name += "駅"
-                    if cat == 1 and lang == "en" and not name.endswith(("Station", "Sta.")):
-                        name += " Sta."
-                    # 英字は幅が全角の半分ほどなので、字数の上限を倍にする (載せる POI の数を日本語とそろえる)
-                    limit = POI_MAX_CHARS * 2 if lang == "en" else POI_MAX_CHARS
-                    if len(name) > limit or name.endswith(_POI_SKIP_SUFFIX) \
+                    name = poi_label_name(props, name, cat, lang)
+                    if name is None or name.endswith(_POI_SKIP_SUFFIX) \
                             or str(props.get("name", "")).endswith(_POI_SKIP_SUFFIX):
                         continue
                     size, pri, margin = pc["size"], pc.get("pri14", pc["pri"]) if z >= 14 else pc["pri"], pc["margin"]
