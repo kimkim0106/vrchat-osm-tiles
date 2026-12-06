@@ -62,12 +62,17 @@ v2 までのワールドのシェーダーは POI を地名と区別できない
 
 ```
 https://kimkim0106.github.io/vrchat-osm-tiles/tools/ink-geojson/             ペンの線の取り出し
+https://kimkim0106.github.io/vrchat-osm-tiles/tools/timetable-kml/           時刻表から時系列 KML を作る
 ```
 
 ワールドの設定タブレットの「書き出す」で出した GeoJSON (地図用のペンで書いた線) を、VRChat のログ (`output_log_*.txt`) か
 Unity の `Editor.log` から取り出すページです。ログはブラウザの中だけで読み、どこにも送りません。
 中身はリポジトリの `tools/ink-geojson/index.html` で、
 Actions が `tools/` をそのままサイトに写します。`tools/` を変えて main に push すると、地域は焼かずに配り直します。
+
+「時刻表から時系列 KML を作る」は、路線の形状 (GeoJSON / KML / GPX の線と駅の点) と表の形の時刻表、または GTFS から、
+ワールドの GIS タブの「再生」で動かせる時系列の KML / GeoJSON を作るページです (`tools/timetable-kml/index.html`)。
+データはブラウザの中だけで処理し、どこにも送りません。
 
 ## 焼いた地域は固定する
 
