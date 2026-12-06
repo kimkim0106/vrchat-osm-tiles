@@ -511,7 +511,9 @@ def dist_dirs(site):
 
 
 TOOLS_LINK = ('<p>ツール: <a href="tools/ink-geojson/">ペンの線の取り出し</a> '
-              '(VRChat のログから、設定タブレットで書き出した GeoJSON を取り出す)。</p>')
+              '(VRChat のログから、設定タブレットで書き出した GeoJSON を取り出す)、'
+              '<a href="tools/timetable-kml/">時刻表から時系列 KML を作る</a> '
+              '(路線の形状と時刻表・GTFS から、再生できる KML / GeoJSON を作る)。</p>')
 
 
 def write_indexes(site, tools=False):

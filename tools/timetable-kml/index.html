@@ -1,0 +1,1253 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>時刻表から時系列 KML を作る</title>
+<!--
+  路線の形状 (GeoJSON / KML / GPX の線と駅の点) と時刻表 (表の形のテキスト)、または GTFS から、
+  列車 (便) ごとの時刻つきの線 (KML の gx:Track、または GeoJSON の coordTimes) を作る。
+  VRC Map Viewer の「GIS」タブで読み込み、「再生」のページで動かす (VmtOverlay の「時系列」)。
+  データはブラウザの中だけで読み、どこにも送らない (外部のスクリプトも読まない)。
+  配信リポジトリ (vrchat-osm-tiles) の tools/timetable-kml/index.html に同じものを置き、Pages で配る
+  (https://kimkim0106.github.io/vrchat-osm-tiles/tools/timetable-kml/)。変えたら両方そろえる。
+
+  id="core" のスクリプトは画面に触らない計算だけ (node で試せる。Tools/TimetableKml/test_core.mjs)。
+  見本 (SAMPLE) は samples/setagaya_line.geojson と samples/setagaya_timetable.csv の写し。
+-->
+<style>
+:root {
+  --bg: #f6f5f1; --surface: #ffffff; --surface-2: #efeee9; --text: #1d1d1b; --muted: #66645e;
+  --border: #d9d7d0; --accent: #1f5fae; --accent-text: #ffffff; --accent-soft: #e3ecf8;
+  --ok: #2c7a3f; --warn: #a2560a; --warn-soft: #fbefe1; --err: #b3261e; --err-soft: #fbe9e7;
+  --preview-bg: #e9e7e1; --preview-line: #a9a59a; --radius: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161615; --surface: #1f1f1d; --surface-2: #2a2a27; --text: #ecebe6; --muted: #a4a29a;
+    --border: #3a3935; --accent: #6ea4ea; --accent-text: #0e1724; --accent-soft: #1d2a3b;
+    --ok: #74c487; --warn: #e9a35a; --warn-soft: #33261a; --err: #f2938c; --err-soft: #3a1f1d;
+    --preview-bg: #2a2a27; --preview-line: #6b6860;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 15px/1.6 system-ui, -apple-system, "Hiragino Sans", "Yu Gothic UI", "Noto Sans JP", sans-serif;
+}
+main { max-width: 920px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 16px; margin: 0 0 10px; }
+p { margin: 6px 0; }
+.lead { color: var(--muted); margin-bottom: 18px; }
+section { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; margin: 14px 0; }
+label { display: inline-flex; align-items: center; gap: 6px; }
+.row { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin: 8px 0; }
+.field { display: flex; flex-direction: column; gap: 3px; font-size: 13px; color: var(--muted); }
+.field > input, .field > select { min-width: 110px; }
+input[type=text], input[type=date], input[type=number], select, textarea {
+  font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 6px; padding: 5px 8px;
+}
+textarea { width: 100%; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; tab-size: 12; }
+button {
+  font: inherit; color: var(--text); background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 12px; cursor: pointer;
+}
+button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg label { padding: 6px 14px; cursor: pointer; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg label:has(input:checked) { background: var(--accent); color: var(--accent-text); }
+.seg label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+.drop {
+  border: 2px dashed var(--border); border-radius: var(--radius); padding: 14px; text-align: center;
+  color: var(--muted); background: var(--surface-2);
+}
+.drop.over { border-color: var(--accent); background: var(--accent-soft); }
+.hint { font-size: 13px; color: var(--muted); }
+.list { max-height: 190px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; margin: 8px 0; }
+.list label { display: flex; }
+.swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; flex: none; }
+.msg { border-radius: 6px; padding: 6px 10px; margin: 6px 0; font-size: 14px; }
+.msg.err { background: var(--err-soft); color: var(--err); }
+.msg.warn { background: var(--warn-soft); color: var(--warn); }
+.msg.ok { background: var(--accent-soft); }
+canvas { width: 100%; height: 380px; background: var(--preview-bg); border-radius: 8px; display: block; }
+.play { display: flex; gap: 10px; align-items: center; margin: 8px 0; }
+.play input[type=range] { flex: 1; }
+.play output { font-variant-numeric: tabular-nums; min-width: 9em; text-align: right; }
+details { margin: 8px 0; }
+summary { cursor: pointer; color: var(--accent); }
+code { background: var(--surface-2); border-radius: 4px; padding: 1px 4px; font-size: 13px; }
+pre { background: var(--surface-2); border-radius: 6px; padding: 8px 10px; overflow: auto; font-size: 13px; margin: 6px 0; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+<h1>時刻表から時系列 KML を作る</h1>
+<p class="lead">路線の形状と時刻表から、列車が時刻どおりに線の上を進むデータを作ります。VRC Map Viewer の「GIS」タブで読み込み、「再生」で動かせます。データはこのページの中だけで処理し、どこにも送りません。</p>
+
+<section>
+  <h2>1. 元データ</h2>
+  <div class="seg" role="radiogroup" aria-label="元データの種類">
+    <label><input type="radio" name="mode" value="tt" checked>路線の形状 + 時刻表</label>
+    <label><input type="radio" name="mode" value="gtfs">GTFS</label>
+  </div>
+
+  <div id="paneTt">
+    <div class="row">
+      <button id="btnSample" type="button">見本を入れる（世田谷線・架空の時刻）</button>
+    </div>
+    <h2 style="margin-top:14px">路線の形状</h2>
+    <div class="drop" id="dropShape">
+      線 (路線) と、名前つきの点 (駅) が入った GeoJSON / KML / GPX をここにドロップ
+      <div class="row" style="justify-content:center"><button type="button" id="btnShape">ファイルを選ぶ</button><button type="button" id="btnShapeClear">消す</button></div>
+      <input type="file" id="fileShape" multiple accept=".geojson,.json,.kml,.gpx,.xml" hidden>
+    </div>
+    <div id="shapeInfo" class="hint"></div>
+    <div id="lineBox" hidden>
+      <div class="row"><span>使う線</span><button type="button" id="btnAllLines">全部</button><button type="button" id="btnNoLines">なし</button>
+        <span class="hint">時刻表の駅と駅の間は、選んだ線の上の最短の道でつなぎます。</span></div>
+      <div class="list" id="lineList"></div>
+    </div>
+    <details>
+      <summary>駅の位置を手で足す（形状のファイルに駅の点が無いとき）</summary>
+      <p class="hint">1 行に「駅名, 緯度, 経度」。線のいちばん近い所に寄せます。</p>
+      <textarea id="txtStations" rows="4" placeholder="三軒茶屋, 35.6437, 139.6713"></textarea>
+    </details>
+
+    <h2 style="margin-top:14px">時刻表</h2>
+    <p class="hint">表計算ソフトからそのまま貼れます (タブ区切り・カンマ区切り)。1 列目が駅名、2 列目からが列車。上から下へ進む順に書きます。逆向きの列車は、空行で区切って別の表にします。</p>
+    <textarea id="txtTimetable" rows="12" spellcheck="false" placeholder="下り,列車A,列車B&#10;三軒茶屋,8:00,8:06&#10;西太子堂,8:01,8:07&#10;…"></textarea>
+    <div class="row">
+      <button type="button" id="btnTimetable">ファイルから読む</button>
+      <input type="file" id="fileTimetable" accept=".csv,.tsv,.txt" hidden>
+      <label><input type="checkbox" id="chkTranspose">行と列を入れ替える（列車が行、駅が列の表）</label>
+    </div>
+    <details>
+      <summary>書き方</summary>
+      <ul class="hint">
+        <li>時刻は <code>8:05</code>、<code>8:05:30</code>、<code>805</code>。0 時をまたぐと翌日として扱います (<code>24:10</code> も可)。</li>
+        <li>着と発を分けるには、同じ駅を 2 行続ける (<code>上町 着</code> / <code>上町 発</code> でもよい) か、1 つのマスに <code>8:10/8:11</code>。</li>
+        <li>通過・経由しない駅は、空欄か <code>レ</code>、<code>↓</code>、<code>-</code>、<code>=</code>、<code>||</code>。</li>
+        <li>1 行目に「:」のある時刻が無ければ、列車の名前の行として読みます。</li>
+      </ul>
+    </details>
+  </div>
+
+  <div id="paneGtfs" hidden>
+    <div class="drop" id="dropGtfs" style="margin-top:12px">
+      GTFS の zip (または展開した .txt 一式) をここにドロップ
+      <div class="row" style="justify-content:center"><button type="button" id="btnGtfs">ファイルを選ぶ</button></div>
+      <input type="file" id="fileGtfs" multiple accept=".zip,.txt" hidden>
+    </div>
+    <div id="gtfsInfo" class="hint"></div>
+    <div id="gtfsBox" hidden>
+      <div class="row"><span>路線</span><button type="button" id="btnAllRoutes">全部</button><button type="button" id="btnNoRoutes">なし</button></div>
+      <div class="list" id="routeList"></div>
+      <div class="row">
+        <label class="field">始発の時刻 (から)<input type="text" id="gtfsFrom" value="8:00" size="6"></label>
+        <label class="field">(まで)<input type="text" id="gtfsTo" value="9:00" size="6"></label>
+        <label class="field">便の数の上限<input type="number" id="gtfsMax" value="100" min="1" max="2000" style="width:90px"></label>
+      </div>
+      <p class="hint">下の「日付」に運行する便だけを使います (calendar.txt / calendar_dates.txt)。shapes.txt が無い便は、停留所を直線でつなぎます。</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>2. 設定</h2>
+  <div class="row">
+    <label class="field">日付<input type="date" id="optDate"></label>
+    <label class="field">時差<input type="text" id="optTz" value="+09:00" size="7"></label>
+    <label class="field">形式<select id="optFormat"><option value="kml">KML (gx:Track)</option><option value="geojson">GeoJSON (coordTimes・小さい)</option></select></label>
+    <label class="field">通った跡<select id="optTail"><option value="0">残す</option><option value="1">1 分で消す</option><option value="3" >3 分で消す</option><option value="5">5 分で消す</option><option value="10">10 分で消す</option></select></label>
+  </div>
+  <div class="row">
+    <label class="field">線の色<select id="optColor"><option value="train">列車ごとに色分け</option><option value="line">路線の色</option><option value="one">1 色</option></select></label>
+    <label class="field">色 (1 色のとき)<input type="color" id="optOne" value="#d32f2f"></label>
+    <label class="field">線の太さ<input type="number" id="optWidth" value="4" min="0.5" max="20" step="0.5" style="width:80px"></label>
+    <label class="field">間引き (m)<input type="number" id="optSimplify" value="5" min="0" max="500" step="1" style="width:80px"></label>
+  </div>
+  <div class="row">
+    <label><input type="checkbox" id="optRoute" checked>路線の線も入れる（時刻なし・いつも表示）</label>
+    <label><input type="checkbox" id="optStations" checked>駅の点も入れる</label>
+  </div>
+</section>
+
+<section>
+  <h2>3. 結果</h2>
+  <div id="messages"></div>
+  <div id="resultBox" hidden>
+    <canvas id="preview"></canvas>
+    <div class="play">
+      <button type="button" id="btnPlay" class="primary">▶ 再生</button>
+      <input type="range" id="slider" min="0" max="1000" value="1000" aria-label="時刻">
+      <output id="clock"></output>
+    </div>
+    <div id="stats" class="hint"></div>
+    <div class="row">
+      <button type="button" id="btnDownload" class="primary">ダウンロード</button>
+      <button type="button" id="btnCopy">コピー</button>
+      <span id="copied" class="hint"></span>
+    </div>
+    <details>
+      <summary>中身を見る（先頭 3000 字）</summary>
+      <pre id="outHead"></pre>
+    </details>
+    <details>
+      <summary>VRC Map Viewer での使い方</summary>
+      <ul class="hint">
+        <li>タブレットの「GIS」タブ →「読み込む」で、ファイルを置いた URL を入れるか、中身を貼り付けて「描く」。</li>
+        <li>貼り付けは 5 万字まで。4 万字を超えると自分にだけ表示されます。大きいデータは URL で (列車を減らす、間引きを大きくする、GeoJSON にすると小さくなります)。</li>
+        <li>「再生」のページで ▶ を押すと、時刻に合わせて線が伸びます。</li>
+      </ul>
+    </details>
+  </div>
+</section>
+</main>
+
+<script id="core">
+'use strict';
+const Core = (() => {
+  const R = 6371008.8, RAD = Math.PI / 180;
+  const PALETTE = ['#d32f2f', '#1565c0', '#2e7d32', '#f57c00', '#7b1fa2', '#00838f', '#c2185b', '#5d4037'];
+
+  function dist(a, b) {
+    const x = (b[0] - a[0]) * RAD * Math.cos((a[1] + b[1]) * 0.5 * RAD), y = (b[1] - a[1]) * RAD;
+    return Math.hypot(x, y) * R;
+  }
+  function normName(s) {
+    const t = String(s == null ? '' : s).normalize('NFKC').replace(/\s+/g, '');
+    const u = t.replace(/[(\[].*?[)\]]$/, '').replace(/駅$/, '');
+    return u || t;
+  }
+  function validLL(c) {
+    return Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
+      && Math.abs(c[0]) <= 180 && Math.abs(c[1]) <= 90;
+  }
+  function unescapeXml(s) {
+    return String(s).replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<[^>]*>/g, '')
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+      .replace(/&#(\d+);/g, (m, d) => String.fromCodePoint(+d)).replace(/&#x([0-9a-f]+);/gi, (m, h) => String.fromCodePoint(parseInt(h, 16)))
+      .replace(/&amp;/g, '&').trim();
+  }
+
+  // ---------- 形状のファイル ----------
+  function addLine(out, name, operator, color, parts) {
+    const good = [];
+    for (const p of parts) {
+      const q = [];
+      for (const c of p) { if (validLL(c)) q.push([c[0], c[1]]); else out.bad++; }
+      if (q.length >= 2) good.push(q);
+    }
+    if (good.length) out.lines.push({ name: name || '', operator: operator || '', color: color || '', parts: good });
+  }
+  function addPoint(out, name, c) {
+    if (!validLL(c)) { out.bad++; return; }
+    if (name) out.points.push({ name: String(name), lon: c[0], lat: c[1] });
+  }
+  function walkGeoJson(g, props, out) {
+    if (!g || typeof g !== 'object') return;
+    const p = props || {};
+    switch (g.type) {
+      case 'FeatureCollection': for (const f of g.features || []) walkGeoJson(f, null, out); break;
+      case 'Feature': walkGeoJson(g.geometry, g.properties || {}, out); break;
+      case 'GeometryCollection': for (const x of g.geometries || []) walkGeoJson(x, p, out); break;
+      case 'LineString': addLine(out, p.name, p.operator, p.stroke || p.color, [g.coordinates || []]); break;
+      case 'MultiLineString': addLine(out, p.name, p.operator, p.stroke || p.color, g.coordinates || []); break;
+      case 'Point': addPoint(out, p.name, g.coordinates); break;
+      default: out.skipped++;
+    }
+  }
+  function kmlCoords(text) {
+    const pts = [];
+    for (const tok of text.trim().split(/\s+/)) {
+      const a = tok.split(',').map(Number);
+      if (a.length >= 2) pts.push([a[0], a[1]]);
+    }
+    return pts;
+  }
+  function parseKml(t, out) {
+    t = t.replace(/<!--[\s\S]*?-->/g, '');
+    const re = /<Placemark[\s>][\s\S]*?<\/Placemark>/g;
+    let m;
+    while ((m = re.exec(t))) {
+      const pm = m[0];
+      const nm = /<name>([\s\S]*?)<\/name>/.exec(pm);
+      const name = nm ? unescapeXml(nm[1]) : '';
+      const parts = [];
+      let g;
+      const reLine = /<(LineString|LinearRing)[\s>][\s\S]*?<coordinates>([\s\S]*?)<\/coordinates>/g;
+      while ((g = reLine.exec(pm))) if (g[1] === 'LineString') parts.push(kmlCoords(g[2]));
+      const reTrack = /<gx:Track[\s>][\s\S]*?<\/gx:Track>/g;
+      while ((g = reTrack.exec(pm))) {
+        const pts = [];
+        const reC = /<gx:coord>([\s\S]*?)<\/gx:coord>/g;
+        let c;
+        while ((c = reC.exec(g[0]))) { const a = c[1].trim().split(/\s+/).map(Number); if (a.length >= 2) pts.push([a[0], a[1]]); }
+        parts.push(pts);
+      }
+      if (parts.length) addLine(out, name, '', '', parts);
+      const rePoint = /<Point[\s>][\s\S]*?<coordinates>([\s\S]*?)<\/coordinates>/g;
+      while ((g = rePoint.exec(pm))) { const c = kmlCoords(g[1])[0]; if (c) addPoint(out, name, c); }
+    }
+  }
+  function attr(tag, name) {
+    const m = new RegExp('\\b' + name + '\\s*=\\s*["\']([^"\']*)["\']').exec(tag);
+    return m ? Number(m[1]) : NaN;
+  }
+  function parseGpx(t, out) {
+    t = t.replace(/<!--[\s\S]*?-->/g, '');
+    let m;
+    const reW = /<wpt\b([^>]*)>([\s\S]*?)<\/wpt>/g;
+    while ((m = reW.exec(t))) {
+      const nm = /<name>([\s\S]*?)<\/name>/.exec(m[2]);
+      addPoint(out, nm ? unescapeXml(nm[1]) : '', [attr(m[1], 'lon'), attr(m[1], 'lat')]);
+    }
+    const reT = /<(trk|rte)\b[^>]*>([\s\S]*?)<\/\1>/g;
+    while ((m = reT.exec(t))) {
+      const body = m[2];
+      const nm = /<name>([\s\S]*?)<\/name>/.exec(body.replace(/<(trkpt|rtept)\b[\s\S]*?<\/\1>/g, ''));
+      const parts = [];
+      const segs = m[1] === 'trk' ? body.match(/<trkseg\b[\s\S]*?<\/trkseg>/g) || [] : [body];
+      for (const s of segs) {
+        const pts = [];
+        const reP = /<(?:trkpt|rtept)\b([^>]*)>/g;
+        let p;
+        while ((p = reP.exec(s))) pts.push([attr(p[1], 'lon'), attr(p[1], 'lat')]);
+        parts.push(pts);
+      }
+      addLine(out, nm ? unescapeXml(nm[1]) : '', '', '', parts);
+    }
+  }
+  /** GeoJSON / KML / GPX → { lines: [{name, operator, color, parts}], points: [{name, lon, lat}], bad, skipped } */
+  function parseShape(text) {
+    const out = { lines: [], points: [], bad: 0, skipped: 0 };
+    const t = String(text).replace(/^\uFEFF/, '').trim();
+    if (!t) return out;
+    if (t[0] === '<') { if (/<gpx[\s>]/i.test(t)) parseGpx(t, out); else parseKml(t, out); }
+    else walkGeoJson(JSON.parse(t), null, out);
+    return out;
+  }
+  /** 同じ名前 (と事業者) の線をまとめる。 */
+  function groupLines(lines, fallbackName) {
+    const map = new Map();
+    for (const l of lines) {
+      const label = (l.name || fallbackName || '名前なし') + (l.operator ? '（' + l.operator + '）' : '');
+      let g = map.get(label);
+      if (!g) { g = { label, color: l.color, parts: [] }; map.set(label, g); }
+      for (const p of l.parts) g.parts.push(p);
+    }
+    return [...map.values()];
+  }
+
+  // ---------- 線のつながり ----------
+  function buildGraph(partsList, joinTol) {
+    const nodes = [], adj = [], edges = [], key = new Map();
+    function node(c) {
+      const k = Math.round(c[0] * 1e5) + ',' + Math.round(c[1] * 1e5);
+      let i = key.get(k);
+      if (i === undefined) { i = nodes.length; nodes.push([c[0], c[1]]); adj.push([]); key.set(k, i); }
+      return i;
+    }
+    function link(a, b) {
+      if (a === b) return;
+      const d = dist(nodes[a], nodes[b]);
+      adj[a].push([b, d]); adj[b].push([a, d]);
+    }
+    for (const p of partsList) {
+      let a = node(p[0]);
+      for (let i = 1; i < p.length; i++) {
+        const b = node(p[i]);
+        if (a !== b) { link(a, b); edges.push([a, b]); }
+        a = b;
+      }
+    }
+    // 切れている端どうしを近ければつなぐ
+    if (joinTol > 0) {
+      const cell = joinTol / 111000 * 1.5, grid = new Map();
+      const ck = (c, dx, dy) => (Math.floor(c[0] / cell) + dx) + ',' + (Math.floor(c[1] / cell) + dy);
+      nodes.forEach((c, i) => { const k = ck(c, 0, 0); if (!grid.has(k)) grid.set(k, []); grid.get(k).push(i); });
+      const n0 = nodes.length;
+      for (let i = 0; i < n0; i++) {
+        if (adj[i].length !== 1) continue;
+        let best = -1, bd = joinTol;
+        for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+          for (const j of grid.get(ck(nodes[i], dx, dy)) || []) {
+            if (j === i || adj[i].some(e => e[0] === j)) continue;
+            const d = dist(nodes[i], nodes[j]);
+            if (d <= bd) { bd = d; best = j; }
+          }
+        }
+        if (best >= 0) { link(i, best); edges.push([i, best]); }
+      }
+    }
+    return { nodes, adj, edges, link };
+  }
+  /** 点にいちばん近い辺の上の点。{ edge, t, pos, d } */
+  function nearestOnGraph(g, c) {
+    const kx = RAD * R * Math.cos(c[1] * RAD), ky = RAD * R;
+    let best = null;
+    for (let i = 0; i < g.edges.length; i++) {
+      const a = g.nodes[g.edges[i][0]], b = g.nodes[g.edges[i][1]];
+      const ax = (a[0] - c[0]) * kx, ay = (a[1] - c[1]) * ky, bx = (b[0] - c[0]) * kx, by = (b[1] - c[1]) * ky;
+      const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+      let t = len2 > 0 ? -(ax * dx + ay * dy) / len2 : 0;
+      t = Math.max(0, Math.min(1, t));
+      const d = Math.hypot(ax + dx * t, ay + dy * t);
+      if (!best || d < best.d) best = { edge: i, t, d, pos: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] };
+    }
+    return best;
+  }
+  /** 辺の途中に節を作って返す (端に近ければ端の節)。 */
+  function splitAt(g, hit) {
+    const [a, b] = g.edges[hit.edge];
+    if (dist(hit.pos, g.nodes[a]) < 0.5) return a;
+    if (dist(hit.pos, g.nodes[b]) < 0.5) return b;
+    const n = g.nodes.length;
+    g.nodes.push(hit.pos); g.adj.push([]);
+    g.link(a, n); g.link(n, b);
+    g.edges[hit.edge] = [a, n]; g.edges.push([n, b]);
+    return n;
+  }
+  function shortestPath(g, s, t) {
+    if (s === t) return [s];
+    const n = g.nodes.length, D = new Float64Array(n).fill(Infinity), prev = new Int32Array(n).fill(-1);
+    const heap = [[0, s]];
+    D[s] = 0;
+    const up = i => { while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
+    const down = i => { for (;;) { let l = i * 2 + 1, r = l + 1, m = i; if (l < heap.length && heap[l][0] < heap[m][0]) m = l; if (r < heap.length && heap[r][0] < heap[m][0]) m = r; if (m === i) break; [heap[m], heap[i]] = [heap[i], heap[m]]; i = m; } };
+    while (heap.length) {
+      const top = heap[0], last = heap.pop();
+      if (heap.length) { heap[0] = last; down(0); }
+      const [d, u] = top;
+      if (d > D[u]) continue;
+      if (u === t) break;
+      for (const [v, w] of g.adj[u]) {
+        const nd = d + w;
+        if (nd < D[v]) { D[v] = nd; prev[v] = u; heap.push([nd, v]); up(heap.length - 1); }
+      }
+    }
+    if (!Number.isFinite(D[t])) return null;
+    const path = [];
+    for (let u = t; u !== -1; u = prev[u]) path.push(u);
+    return path.reverse();
+  }
+  /** 折れ線の間引き (Douglas-Peucker、m)。端は残す。 */
+  function simplify(pts, tol) {
+    if (!(tol > 0) || pts.length <= 2) return pts.slice();
+    const lat0 = pts[0][1], kx = RAD * R * Math.cos(lat0 * RAD), ky = RAD * R;
+    const keep = new Uint8Array(pts.length);
+    keep[0] = keep[pts.length - 1] = 1;
+    const stack = [[0, pts.length - 1]];
+    while (stack.length) {
+      const [i, j] = stack.pop();
+      const ax = pts[i][0] * kx, ay = pts[i][1] * ky, dx = pts[j][0] * kx - ax, dy = pts[j][1] * ky - ay, len2 = dx * dx + dy * dy;
+      let worst = -1, wd = tol;
+      for (let k = i + 1; k < j; k++) {
+        const px = pts[k][0] * kx - ax, py = pts[k][1] * ky - ay;
+        let t = len2 > 0 ? (px * dx + py * dy) / len2 : 0;
+        t = Math.max(0, Math.min(1, t));
+        const d = Math.hypot(px - dx * t, py - dy * t);
+        if (d > wd) { wd = d; worst = k; }
+      }
+      if (worst >= 0) { keep[worst] = 1; stack.push([i, worst], [worst, j]); }
+    }
+    return pts.filter((p, i) => keep[i]);
+  }
+
+  // ---------- 時刻表 ----------
+  const PASS = /^(|レ|↓|↑|\||\|\||‖|∥|-|ー|―|=|…|\.\.\.|通過|経由なし)$/;
+  function parseClock(s) {
+    s = String(s).trim().replace(/[着発]$/, '');
+    let m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+    if (!m) { m = /^(\d{1,2})(\d{2})$/.exec(s); }
+    if (!m) return NaN;
+    const h = +m[1], mi = +m[2], sec = +(m[3] || 0);
+    if (mi > 59 || sec > 59 || h > 47) return NaN;
+    return h * 3600 + mi * 60 + sec;
+  }
+  /** マス → [着, 発] (秒)。通過は null、読めなければ undefined。 */
+  function parseCell(s) {
+    s = String(s == null ? '' : s).trim();
+    if (PASS.test(s)) return null;
+    const two = s.split(/\s*[\/~〜]\s*|\s+/).filter(x => x);
+    if (two.length === 2) {
+      const a = parseClock(two[0]), b = parseClock(two[1]);
+      if (!Number.isNaN(a) && !Number.isNaN(b)) return [a, b];
+      return undefined;
+    }
+    const a = parseClock(s);
+    return Number.isNaN(a) ? undefined : [a, a];
+  }
+  function splitRow(line, delim) {
+    if (delim === ' ') return line.trim().split(/\s{2,}|\t/).map(s => s.trim());
+    return line.split(delim).map(s => s.trim().replace(/^"(.*)"$/, '$1'));
+  }
+  /** 表の形の時刻表 → { trains: [{ name, stops: [{ station, arr, dep }] }], warnings } */
+  function parseTimetable(text, transpose) {
+    const warnings = [], trains = [];
+    const src = String(text).normalize('NFKC').replace(/\r\n?/g, '\n');
+    const blocks = src.split(/\n[ \t]*(?:\n[ \t]*)+/).map(b => b.split('\n').filter(l => l.trim())).filter(b => b.length);
+    blocks.forEach((lines, bi) => {
+      const delim = lines.some(l => l.includes('\t')) ? '\t' : lines.some(l => l.includes(',')) ? ',' : ' ';
+      let rows = lines.map(l => splitRow(l, delim));
+      const width = Math.max(...rows.map(r => r.length));
+      rows.forEach(r => { while (r.length < width) r.push(''); });
+      if (transpose) rows = rows[0].map((_, c) => rows.map(r => r[c]));
+      // 2 列目が「着」「発」だけの表は駅名に寄せる
+      if (rows.length && rows.every((r, i) => i === 0 || /^(着|発|)$/.test(r[1])) && rows.some(r => /^(着|発)$/.test(r[1]))) {
+        rows = rows.map(r => [r[0] + (/^(着|発)$/.test(r[1]) ? ' ' + r[1] : ''), ...r.slice(2)]);
+      }
+      // 見出しの行かどうかは「:」のある時刻で決める (列車番号の 101 などを時刻と読まない)
+      const isTime = c => /\d:\d\d/.test(c) && parseCell(c) != null;
+      let names = null;
+      if (rows.length && !rows[0].slice(1).some(isTime)) names = rows.shift();
+      const cols = rows.length ? rows[0].length : 0;
+      for (let c = 1; c < cols; c++) {
+        const name = (names && names[c]) || (blocks.length > 1 ? '表' + (bi + 1) + ' ' : '') + '列車 ' + c;
+        const stops = [];
+        let last = -Infinity, wrapped = 0;
+        for (const r of rows) {
+          let station = r[0], kind = '';
+          const km = /^(.*?)[\s(]*(着|発)\)?$/.exec(station);
+          if (km && /[\s(](着|発)\)?$/.test(station)) { station = km[1].trim(); kind = km[2]; }
+          if (!station) continue;
+          const v = parseCell(r[c]);
+          if (v === null) continue;
+          if (v === undefined) { warnings.push(`「${name}」の「${r[0]}」の「${r[c]}」を時刻として読めません (飛ばしました)`); continue; }
+          const tt = v.map(t => {
+            t += wrapped;
+            if (t < last) {
+              if (last - t > 12 * 3600) { t += 86400; wrapped += 86400; }
+              else { warnings.push(`「${name}」の「${r[0]}」で時刻が戻っています (${fmtClock(t)} < ${fmtClock(last)})`); t = last; }
+            }
+            last = t;
+            return t;
+          });
+          const prev = stops[stops.length - 1];
+          if (prev && normName(prev.station) === normName(station)) { prev.dep = tt[1]; continue; }
+          stops.push({ station, arr: tt[0], dep: tt[1], kind });
+        }
+        if (stops.length >= 2) trains.push({ name, stops });
+        else if (stops.length === 1) warnings.push(`「${name}」は時刻が 1 駅しか無いので使いません`);
+      }
+    });
+    return { trains, warnings };
+  }
+  function fmtClock(t) {
+    t = Math.round(t);
+    const p = n => String(n).padStart(2, '0');
+    return Math.floor(t / 3600) + ':' + p(Math.floor(t / 60) % 60) + (t % 60 ? ':' + p(t % 60) : '');
+  }
+  /** 「駅名, 緯度, 経度」の行 → [{ name, lon, lat }] */
+  function parseStationList(text) {
+    const out = [];
+    for (const line of String(text).normalize('NFKC').split(/\r?\n/)) {
+      const a = line.split(/[,\t]/).map(s => s.trim());
+      if (a.length < 3 || !a[0]) continue;
+      let lat = Number(a[1]), lon = Number(a[2]);
+      if (Math.abs(lat) > 90) [lat, lon] = [lon, lat];
+      if (validLL([lon, lat])) out.push({ name: a[0], lon, lat });
+    }
+    return out;
+  }
+
+  /** 折れ線に距離で時刻を振る。t0 = 始めの時刻、t1 = 終わりの時刻。端の点は入れない。 */
+  function timedInterior(poly, t0, t1) {
+    let total = 0;
+    const cum = [0];
+    for (let i = 1; i < poly.length; i++) { total += dist(poly[i - 1], poly[i]); cum.push(total); }
+    const out = [];
+    for (let i = 1; i < poly.length - 1; i++) out.push([poly[i][0], poly[i][1], total > 0 ? t0 + (t1 - t0) * cum[i] / total : t0]);
+    return out;
+  }
+  /** 停車の並び [{ pos, arr, dep }] と区間の折れ線 legs[i] (i → i+1) から、時刻つきの点の並びを作る。 */
+  function buildTrack(stops, legs, tol) {
+    const pts = [];
+    for (let i = 0; i < stops.length; i++) {
+      const s = stops[i];
+      pts.push([s.pos[0], s.pos[1], s.arr]);
+      if (s.dep > s.arr) pts.push([s.pos[0], s.pos[1], s.dep]);
+      if (i + 1 < stops.length) {
+        const poly = simplify(legs[i], tol);
+        for (const p of timedInterior(poly, s.dep, stops[i + 1].arr)) pts.push(p);
+      }
+    }
+    return pts;
+  }
+
+  /**
+   * 形状 + 時刻表。
+   * groups: 使う線 [{ label, color, parts }]、points: 駅の点 [{ name, lon, lat }]、trains: parseTimetable の結果。
+   * → { tracks: [{ name, lineColor, pts: [[lon, lat, 秒]] }], routes: [[[lon, lat]]], stations, warnings }
+   */
+  function fromTimetable({ groups, points, trains, joinTol = 30, snapTol = 300, tol = 5 }) {
+    const warnings = [];
+    const parts = [];
+    for (const g of groups) for (const p of g.parts) parts.push(p);
+    if (!parts.length) throw new Error('使う線を選んでください');
+    const graph = buildGraph(parts, joinTol);
+    const byName = new Map();
+    for (const p of points) {
+      const k = normName(p.name);
+      if (!byName.has(k)) byName.set(k, []);
+      byName.get(k).push(p);
+    }
+    const stationNode = new Map(), stations = [], missing = new Set();
+    function nodeOf(name) {
+      const k = normName(name);
+      if (stationNode.has(k)) return stationNode.get(k);
+      const cands = byName.get(k);
+      let n = -1;
+      if (!cands) missing.add(name);
+      else {
+        let best = null;
+        for (const c of cands) { const h = nearestOnGraph(graph, [c.lon, c.lat]); if (h && (!best || h.d < best.d)) best = h; }
+        if (best) {
+          if (best.d > snapTol) warnings.push(`駅「${name}」は選んだ線から ${Math.round(best.d)} m 離れています (線に寄せました)`);
+          n = splitAt(graph, best);
+          stations.push({ name: String(name), lon: graph.nodes[n][0], lat: graph.nodes[n][1] });
+        }
+      }
+      stationNode.set(k, n);
+      return n;
+    }
+    for (const tr of trains) for (const s of tr.stops) nodeOf(s.station);
+    if (missing.size) {
+      throw new Error('駅の位置が分かりません: ' + [...missing].join('、')
+        + ' (形状のファイルに同じ名前の点を入れるか、「駅の位置を手で足す」に書いてください)');
+    }
+    const legCache = new Map();
+    function leg(a, b) {
+      const k = a + '>' + b;
+      if (legCache.has(k)) return legCache.get(k);
+      let poly;
+      const rev = legCache.get(b + '>' + a);
+      if (rev) poly = rev.poly.slice().reverse();
+      else {
+        const path = shortestPath(graph, a, b);
+        poly = path ? path.map(i => graph.nodes[i]) : null;
+      }
+      const v = { poly: poly || [graph.nodes[a], graph.nodes[b]], ok: !!poly };
+      legCache.set(k, v);
+      return v;
+    }
+    const tracks = [], noPath = new Set();
+    for (const tr of trains) {
+      const stops = tr.stops.map(s => ({ name: s.station, pos: graph.nodes[stationNode.get(normName(s.station))], node: stationNode.get(normName(s.station)), arr: s.arr, dep: s.dep }));
+      const legs = [];
+      for (let i = 0; i + 1 < stops.length; i++) {
+        const l = leg(stops[i].node, stops[i + 1].node);
+        if (!l.ok) noPath.add(stops[i].name + ' → ' + stops[i + 1].name);
+        legs.push(l.poly);
+      }
+      tracks.push({ name: tr.name, lineColor: groups[0].color || '', pts: buildTrack(stops, legs, tol) });
+    }
+    if (noPath.size) warnings.push('線がつながっていないので直線で結びました: ' + [...noPath].join('、'));
+    return { tracks, routes: parts.map(p => simplify(p, tol)), stations, warnings };
+  }
+
+  // ---------- GTFS ----------
+  function parseCsv(text) {
+    const s = String(text).replace(/^\uFEFF/, '');
+    const rows = [];
+    let row = [], cell = '', q = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (q) {
+        if (ch === '"') { if (s[i + 1] === '"') { cell += '"'; i++; } else q = false; }
+        else cell += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === ',') { row.push(cell); cell = ''; }
+      else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && s[i + 1] === '\n') i++;
+        row.push(cell); cell = '';
+        if (row.length > 1 || row[0] !== '') rows.push(row);
+        row = [];
+      } else cell += ch;
+    }
+    if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+    if (!rows.length) return { head: {}, rows: [] };
+    const head = {};
+    rows[0].forEach((h, i) => { head[h.trim()] = i; });
+    return { head, rows: rows.slice(1) };
+  }
+  function gtfsClock(s) {
+    const m = /^\s*(\d+):(\d\d):(\d\d)\s*$/.exec(s || '');
+    return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : NaN;
+  }
+  /** files: { 'stops.txt': 文字列, … } → 索引つきの GTFS */
+  function loadGtfs(files) {
+    for (const need of ['stops.txt', 'trips.txt', 'stop_times.txt']) if (!files[need]) throw new Error(need + ' がありません');
+    const g = { stops: new Map(), routes: [], trips: [], stopTimes: new Map(), shapes: new Map(), calendar: null, calendarDates: null };
+    let t = parseCsv(files['stops.txt']), h = t.head;
+    for (const r of t.rows) g.stops.set(r[h.stop_id], { name: r[h.stop_name] || '', lon: Number(r[h.stop_lon]), lat: Number(r[h.stop_lat]) });
+    if (files['routes.txt']) {
+      t = parseCsv(files['routes.txt']); h = t.head;
+      for (const r of t.rows) {
+        const sn = r[h.route_short_name] || '', ln = r[h.route_long_name] || '';
+        const col = h.route_color !== undefined && /^[0-9a-f]{6}$/i.test(r[h.route_color] || '') ? '#' + r[h.route_color].toLowerCase() : '';
+        g.routes.push({ id: r[h.route_id], name: [sn, ln].filter(x => x).join(' ') || r[h.route_id], color: col });
+      }
+    }
+    t = parseCsv(files['trips.txt']); h = t.head;
+    for (const r of t.rows) {
+      g.trips.push({
+        id: r[h.trip_id], route: r[h.route_id], service: r[h.service_id],
+        shape: h.shape_id !== undefined ? r[h.shape_id] : '',
+        name: (h.trip_headsign !== undefined && r[h.trip_headsign]) || (h.trip_short_name !== undefined && r[h.trip_short_name]) || r[h.trip_id],
+      });
+    }
+    if (!g.routes.length) g.routes = [...new Set(g.trips.map(x => x.route))].map(id => ({ id, name: id, color: '' }));
+    t = parseCsv(files['stop_times.txt']); h = t.head;
+    for (const r of t.rows) {
+      const id = r[h.trip_id];
+      let a = g.stopTimes.get(id);
+      if (!a) { a = []; g.stopTimes.set(id, a); }
+      a.push([Number(r[h.stop_sequence]), r[h.stop_id], gtfsClock(r[h.arrival_time]), gtfsClock(r[h.departure_time])]);
+    }
+    for (const a of g.stopTimes.values()) a.sort((x, y) => x[0] - y[0]);
+    if (files['shapes.txt']) {
+      t = parseCsv(files['shapes.txt']); h = t.head;
+      for (const r of t.rows) {
+        const id = r[h.shape_id];
+        let a = g.shapes.get(id);
+        if (!a) { a = []; g.shapes.set(id, a); }
+        a.push([Number(r[h.shape_pt_sequence]), Number(r[h.shape_pt_lon]), Number(r[h.shape_pt_lat])]);
+      }
+      for (const [id, a] of g.shapes) { a.sort((x, y) => x[0] - y[0]); g.shapes.set(id, a.map(x => [x[1], x[2]]).filter(validLL)); }
+    }
+    if (files['calendar.txt']) g.calendar = parseCsv(files['calendar.txt']);
+    if (files['calendar_dates.txt']) g.calendarDates = parseCsv(files['calendar_dates.txt']);
+    return g;
+  }
+  /** その日 (YYYY-MM-DD) に運行する service_id。暦のファイルが無ければ null (全部)。 */
+  function gtfsServices(g, date) {
+    if (!g.calendar && !g.calendarDates) return null;
+    const ymd = date.replace(/-/g, ''), [y, m, d] = date.split('-').map(Number);
+    const dow = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+    const set = new Set();
+    if (g.calendar) {
+      const h = g.calendar.head;
+      for (const r of g.calendar.rows) if (r[h[dow]] === '1' && r[h.start_date] <= ymd && ymd <= r[h.end_date]) set.add(r[h.service_id]);
+    }
+    if (g.calendarDates) {
+      const h = g.calendarDates.head;
+      for (const r of g.calendarDates.rows) {
+        if (r[h.date] !== ymd) continue;
+        if (r[h.exception_type] === '1') set.add(r[h.service_id]); else set.delete(r[h.service_id]);
+      }
+    }
+    return set;
+  }
+  /** 停留所を形状の上に、進む向きに順に置く。→ 区間の折れ線の並び (置けなければ null) */
+  function legsOnShape(shape, stops) {
+    if (!shape || shape.length < 2) return null;
+    const cum = [0];
+    for (let i = 1; i < shape.length; i++) cum.push(cum[i - 1] + dist(shape[i - 1], shape[i]));
+    const hits = [];
+    let from = 0, fromT = 0;
+    for (const s of stops) {
+      const kx = RAD * R * Math.cos(s[1] * RAD), ky = RAD * R;
+      let best = null;
+      for (let i = from; i + 1 < shape.length; i++) {
+        const a = shape[i], b = shape[i + 1];
+        const ax = (a[0] - s[0]) * kx, ay = (a[1] - s[1]) * ky, dx = (b[0] - a[0]) * kx, dy = (b[1] - a[1]) * ky, len2 = dx * dx + dy * dy;
+        let t = len2 > 0 ? -(ax * dx + ay * dy) / len2 : 0;
+        t = Math.max(i === from ? fromT : 0, Math.min(1, t));
+        const d = Math.hypot(ax + dx * t, ay + dy * t);
+        if (!best || d < best.d) best = { i, t, d };
+        // 十分近い所を見つけた後、形状を 300 m 進んでも良くならなければ打ち切る (同じ所を 2 度通る路線)
+        if (best.d <= 30 && cum[i] - cum[best.i] > 300) break;
+      }
+      if (!best) return null;
+      hits.push(best);
+      from = best.i; fromT = best.t;
+    }
+    const at = h => { const a = shape[h.i], b = shape[h.i + 1]; return [a[0] + (b[0] - a[0]) * h.t, a[1] + (b[1] - a[1]) * h.t]; };
+    const legs = [];
+    for (let k = 0; k + 1 < hits.length; k++) {
+      const p = [at(hits[k])];
+      for (let i = hits[k].i + 1; i <= hits[k + 1].i; i++) p.push(shape[i]);
+      p.push(at(hits[k + 1]));
+      legs.push(p);
+    }
+    return { legs, pos: hits.map(at), far: Math.max(...hits.map(h => h.d)) };
+  }
+  /** GTFS → fromTimetable と同じ形。routeIds: Set、date: 'YYYY-MM-DD'、from / to: 始発の時刻の範囲 (秒) */
+  function fromGtfs(g, { routeIds, date, from = 0, to = Infinity, maxTrips = 100, tol = 5 }) {
+    const warnings = [], services = gtfsServices(g, date);
+    const routeBy = new Map(g.routes.map(r => [r.id, r]));
+    const picked = [];
+    for (const tr of g.trips) {
+      if (!routeIds.has(tr.route)) continue;
+      if (services && !services.has(tr.service)) continue;
+      const st = (g.stopTimes.get(tr.id) || []).filter(x => g.stops.has(x[1]) && validLL([g.stops.get(x[1]).lon, g.stops.get(x[1]).lat]));
+      const timed = st.filter(x => !Number.isNaN(x[2]) || !Number.isNaN(x[3]));
+      if (timed.length < 2) continue;
+      const start = Number.isNaN(timed[0][3]) ? timed[0][2] : timed[0][3];
+      if (start < from || start > to) continue;
+      picked.push({ tr, timed, start });
+    }
+    picked.sort((a, b) => a.start - b.start);
+    if (picked.length > maxTrips) { warnings.push(`便が ${picked.length} 本あります。始発の早い ${maxTrips} 本だけ使いました`); picked.length = maxTrips; }
+    const tracks = [], routes = [], usedShapes = new Set(), usedStops = new Map();
+    let straight = 0, far = 0;
+    for (const { tr, timed } of picked) {
+      const route = routeBy.get(tr.route) || { name: tr.route, color: '' };
+      let last = -Infinity;
+      const stops = timed.map(x => {
+        const s = g.stops.get(x[1]);
+        let arr = Number.isNaN(x[2]) ? x[3] : x[2], dep = Number.isNaN(x[3]) ? x[2] : x[3];
+        arr = Math.max(arr, last); dep = Math.max(dep, arr); last = dep;
+        usedStops.set(x[1], s);
+        return { pos: [s.lon, s.lat], arr, dep };
+      });
+      const shape = tr.shape ? g.shapes.get(tr.shape) : null;
+      const on = legsOnShape(shape, stops.map(s => s.pos));
+      let legs;
+      if (on) {
+        legs = on.legs;
+        if (on.far > 200) far++;
+        on.pos.forEach((p, i) => { stops[i].pos = p; });
+        if (!usedShapes.has(tr.shape)) { usedShapes.add(tr.shape); routes.push(simplify(shape, tol)); }
+      } else {
+        straight++;
+        legs = stops.slice(1).map((s, i) => [stops[i].pos, s.pos]);
+      }
+      tracks.push({ name: route.name + ' ' + tr.name, lineColor: route.color, pts: buildTrack(stops, legs, tol) });
+    }
+    if (straight) warnings.push(`形状 (shapes.txt) の無い便が ${straight} 本あります。停留所を直線で結びました`);
+    if (far) warnings.push(`停留所が形状から 200 m 以上離れている便が ${far} 本あります`);
+    const stations = [...usedStops.values()].map(s => ({ name: s.name, lon: s.lon, lat: s.lat }));
+    return { tracks, routes, stations, warnings };
+  }
+
+  // ---------- 書き出し ----------
+  function isoAt(date, tz, sec) {
+    const [y, m, d] = date.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d) + Math.round(sec) * 1000);
+    const p = n => String(n).padStart(2, '0');
+    return dt.getUTCFullYear() + '-' + p(dt.getUTCMonth() + 1) + '-' + p(dt.getUTCDate()) + 'T'
+      + p(dt.getUTCHours()) + ':' + p(dt.getUTCMinutes()) + ':' + p(dt.getUTCSeconds()) + tz;
+  }
+  function escapeXml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function kmlColor(hex) { const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex) || [0, 'd3', '2f', '2f']; return ('ff' + m[3] + m[2] + m[1]).toLowerCase(); }
+  /** 時刻を秒に丸め、同じ点・同じ時刻の続きを消す。 */
+  function cleanPts(pts, dec) {
+    const out = [];
+    for (const p of pts) {
+      const q = [+p[0].toFixed(dec), +p[1].toFixed(dec), Math.round(p[2])];
+      const l = out[out.length - 1];
+      if (l && l[0] === q[0] && l[1] === q[1] && l[2] === q[2]) continue;
+      out.push(q);
+    }
+    return out;
+  }
+  /** 跡を消すとき: 線をかたまりに分け、かたまりごとに消える時刻を付ける。止まっている間 (同じ点の続き) では切らない。 */
+  function chunkTrack(pts, tailSec) {
+    if (!(tailSec > 0)) return [{ pts, end: null }];
+    const step = Math.max(tailSec / 3, 15), chunks = [];
+    let start = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const lastPt = i === pts.length - 1;
+      const dwell = !lastPt && pts[i + 1][0] === pts[i][0] && pts[i + 1][1] === pts[i][1];
+      if (lastPt || (!dwell && (pts[i][2] - pts[start][2] >= step || i - start >= 24))) {
+        chunks.push({ pts: pts.slice(start, i + 1), end: pts[i][2] + tailSec });
+        start = i;
+      }
+    }
+    return chunks;
+  }
+  function trackColor(tr, i, opts) {
+    if (opts.colorMode === 'one') return opts.oneColor || PALETTE[0];
+    if (opts.colorMode === 'line' && tr.lineColor) return tr.lineColor;
+    if (opts.colorMode === 'line') return PALETTE[1];
+    return PALETTE[i % PALETTE.length];
+  }
+  /**
+   * res: fromTimetable / fromGtfs の結果。opts: { format, date, tz, tailMin, width, colorMode, oneColor, includeRoute, includeStations, title }
+   * → { text, points, features, tmin, tmax }
+   */
+  function serialize(res, opts) {
+    const dec = 5, tz = opts.tz || '', tail = (opts.tailMin || 0) * 60;
+    const ll = p => p[0] + ',' + p[1];
+    let points = 0, features = 0, tmin = Infinity, tmax = -Infinity;
+    const tracks = res.tracks.map((tr, i) => {
+      const pts = cleanPts(tr.pts, dec);
+      for (const p of pts) { if (p[2] < tmin) tmin = p[2]; if (p[2] > tmax) tmax = p[2]; }
+      return { name: tr.name, color: trackColor(tr, i, opts), chunks: chunkTrack(pts, tail) };
+    });
+    const routes = opts.includeRoute ? res.routes.map(r => r.map(p => [+p[0].toFixed(dec), +p[1].toFixed(dec)])) : [];
+    const stations = opts.includeStations ? res.stations : [];
+    const routeColor = '#8a8a8a', stationColor = '#444444';
+    let text;
+    if (opts.format === 'geojson') {
+      const fs = [];
+      if (routes.length) {
+        fs.push({ type: 'Feature', properties: { name: '路線', stroke: routeColor, 'stroke-width': 1.5 }, geometry: { type: 'MultiLineString', coordinates: routes } });
+        routes.forEach(r => { points += r.length; });
+      }
+      for (const s of stations) {
+        fs.push({ type: 'Feature', properties: { name: s.name, 'marker-color': stationColor, 'marker-size': 'small' }, geometry: { type: 'Point', coordinates: [+s.lon.toFixed(dec), +s.lat.toFixed(dec)] } });
+        points++;
+      }
+      for (const tr of tracks) for (const c of tr.chunks) {
+        const props = { name: tr.name, stroke: tr.color, 'stroke-width': opts.width, coordTimes: c.pts.map(p => isoAt(opts.date, tz, p[2])) };
+        if (c.end !== null) props.end = isoAt(opts.date, tz, c.end);
+        fs.push({ type: 'Feature', properties: props, geometry: { type: 'LineString', coordinates: c.pts.map(p => [p[0], p[1]]) } });
+        points += c.pts.length;
+      }
+      features = fs.length;
+      text = JSON.stringify({ type: 'FeatureCollection', name: opts.title || '時刻表', features: fs });
+    } else {
+      const o = [];
+      o.push('<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">\n<Document><name>' + escapeXml(opts.title || '時刻表') + '</name>\n');
+      const styles = new Map();
+      const style = (color, width) => {
+        const k = color + '/' + width;
+        if (!styles.has(k)) {
+          styles.set(k, 's' + styles.size);
+          o.push('<Style id="s' + (styles.size - 1) + '"><LineStyle><color>' + kmlColor(color) + '</color><width>' + width + '</width></LineStyle><IconStyle><color>' + kmlColor(color) + '</color></IconStyle></Style>\n');
+        }
+        return '#' + styles.get(k);
+      };
+      const trackStyles = tracks.map(tr => style(tr.color, opts.width));
+      const rs = routes.length ? style(routeColor, 1.5) : '', ss = stations.length ? style(stationColor, 1) : '';
+      if (routes.length) {
+        o.push('<Placemark><name>路線</name><styleUrl>' + rs + '</styleUrl><MultiGeometry>');
+        for (const r of routes) { o.push('<LineString><coordinates>' + r.map(ll).join(' ') + '</coordinates></LineString>'); points += r.length; }
+        o.push('</MultiGeometry></Placemark>\n');
+        features++;
+      }
+      for (const s of stations) {
+        o.push('<Placemark><name>' + escapeXml(s.name) + '</name><styleUrl>' + ss + '</styleUrl><Point><coordinates>' + (+s.lon.toFixed(dec)) + ',' + (+s.lat.toFixed(dec)) + '</coordinates></Point></Placemark>\n');
+        points++; features++;
+      }
+      tracks.forEach((tr, i) => {
+        for (const c of tr.chunks) {
+          o.push('<Placemark><name>' + escapeXml(tr.name) + '</name><styleUrl>' + trackStyles[i] + '</styleUrl>');
+          if (c.end !== null) o.push('<TimeSpan><end>' + isoAt(opts.date, tz, c.end) + '</end></TimeSpan>');
+          o.push('<gx:Track>');
+          for (const p of c.pts) o.push('<when>' + isoAt(opts.date, tz, p[2]) + '</when>');
+          for (const p of c.pts) o.push('<gx:coord>' + p[0] + ' ' + p[1] + ' 0</gx:coord>');
+          o.push('</gx:Track></Placemark>\n');
+          points += c.pts.length; features++;
+        }
+      });
+      o.push('</Document>\n</kml>\n');
+      text = o.join('');
+    }
+    return { text, points, features, tmin, tmax, tracks, routes, stations };
+  }
+
+  return {
+    PALETTE, dist, normName, parseShape, groupLines, buildGraph, nearestOnGraph, shortestPath, simplify,
+    parseClock, parseCell, parseTimetable, parseStationList, fmtClock, fromTimetable,
+    parseCsv, loadGtfs, gtfsServices, legsOnShape, fromGtfs, isoAt, chunkTrack, serialize,
+  };
+})();
+if (typeof module !== 'undefined') module.exports = Core;
+</script>
+
+<script>
+'use strict';
+(() => {
+  const SAMPLE = /*SAMPLE*/{"shape": "{\"type\":\"FeatureCollection\",\"name\":\"東急世田谷線 (時刻表ツールの見本)\",\"attribution\":\"「国土数値情報（鉄道データ）」（国土交通省）（https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-N02-2025.html）を加工して作成\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"世田谷線\",\"operator\":\"東急電鉄\",\"kind\":\"民営\",\"stroke\":\"#8e24aa\",\"stroke-width\":2.0},\"geometry\":{\"type\":\"MultiLineString\",\"coordinates\":[[[139.64116,35.66591],[139.64196,35.6658]],[[139.64189,35.66056],[139.64222,35.66526],[139.64218,35.66562],[139.64196,35.6658]],[[139.6419,35.65984],[139.64189,35.66056]],[[139.65535,35.64395],[139.65463,35.64382]],[[139.65952,35.64585],[139.65884,35.64564],[139.65798,35.64524],[139.65625,35.64426],[139.65535,35.64395]],[[139.65042,35.64346],[139.64758,35.64318],[139.64667,35.64338]],[[139.66961,35.64413],[139.66876,35.64408]],[[139.64667,35.64338],[139.64641,35.64352],[139.64615,35.64385]],[[139.66672,35.64438],[139.66598,35.64466]],[[139.66876,35.64408],[139.66791,35.64409],[139.66672,35.64438]],[[139.64636,35.65452],[139.64588,35.65525],[139.64302,35.65783],[139.6426,35.65828],[139.64206,35.65908],[139.64195,35.65936],[139.6419,35.65984]],[[139.65126,35.64353],[139.65042,35.64346]],[[139.64503,35.64791],[139.64649,35.65334],[139.64647,35.65385]],[[139.64647,35.65385],[139.64646,35.65428],[139.64636,35.65452]],[[139.65463,35.64382],[139.65126,35.64353]],[[139.66598,35.64466],[139.66284,35.64594],[139.66185,35.64613],[139.66099,35.64612],[139.6603,35.646]],[[139.64481,35.64719],[139.64503,35.64791]],[[139.6603,35.646],[139.65952,35.64585]],[[139.64615,35.64385],[139.64491,35.64604],[139.64478,35.64655],[139.64481,35.64719]]]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"下高井戸\",\"line\":\"世田谷線\",\"operator\":\"東急電鉄\",\"marker-color\":\"#8e24aa\",\"marker-size\":\"small\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.64156,35.66585]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"若林\",\"line\":\"世田谷線\",\"operator\":\"東急電鉄\",\"marker-color\":\"#8e24aa\",\"marker-size\":\"small\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.65991,35.64593]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"宮の坂\",\"line\":\"世田谷線\",\"operator\":\"東急電鉄\",\"marker-color\":\"#8e24aa\",\"marker-size\":\"small\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.64492,35.64755]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"山下\",\"line\":\"世田谷線\",\"operator\":\"東急電鉄\",\"marker-color\":\"#8e24aa\",\"marker-size\":\"small\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.64646,35.65428]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"世田谷\",\"line\":\"世田谷線\",\"operator\":\"東急電鉄\",\"marker-color\":\"#8e24aa\",\"marker-size\":\"small\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.65084,35.6435]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"松原\",\"line\":\"世田谷線\",\"operator\":\"東急電鉄\",\"marker-color\":\"#8e24aa\",\"marker-size\":\"small\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.64189,35.6602]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"松陰神社前\",\"line\":\"世田谷線\",\"operator\":\"東急電鉄\",\"marker-color\":\"#8e24aa\",\"marker-size\":\"small\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.65499,35.64388]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"三軒茶屋\",\"line\":\"世田谷線\",\"operator\":\"東急電鉄\",\"marker-color\":\"#8e24aa\",\"marker-size\":\"small\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.66918,35.6441]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"上町\",\"line\":\"世田谷線\",\"operator\":\"東急電鉄\",\"marker-color\":\"#8e24aa\",\"marker-size\":\"small\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.64634,35.64359]}},{\"type\":\"Feature\",\"properties\":{\"name\":\"西太子堂\",\"line\":\"世田谷線\",\"operator\":\"東急電鉄\",\"marker-color\":\"#8e24aa\",\"marker-size\":\"small\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[139.66635,35.64452]}}]}", "timetable": "下り（架空の時刻）,列車A,列車B\n三軒茶屋,8:00,8:06\n西太子堂,8:01,8:07\n若林,8:03,8:09\n松陰神社前,8:04,8:10\n世田谷,8:06,8:12\n上町 着,8:07,8:13\n上町 発,8:08,8:14\n宮の坂,8:10,8:16\n山下,8:12,8:18\n松原,8:14,8:20\n下高井戸,8:16,8:22\n\n上り（架空の時刻）,列車C\n下高井戸,8:02\n松原,8:04\n山下,8:06\n宮の坂,8:08\n上町,8:10/8:11\n世田谷,8:12\n松陰神社前,8:14\n若林,8:15\n西太子堂,8:17\n三軒茶屋,8:18\n"}/*END*/;
+  const $ = id => document.getElementById(id);
+  const state = { files: [], groups: [], selected: new Set(), points: [], gtfs: null, routeSel: new Set(), out: null, playing: 0 };
+
+  // ---------- 入力 ----------
+  const mode = () => document.querySelector('input[name=mode]:checked').value;
+  for (const r of document.querySelectorAll('input[name=mode]')) {
+    r.addEventListener('change', () => { $('paneTt').hidden = mode() !== 'tt'; $('paneGtfs').hidden = mode() !== 'gtfs'; schedule(); });
+  }
+  function setupDrop(drop, input, button, onFiles) {
+    button.addEventListener('click', () => input.click());
+    input.addEventListener('change', () => { onFiles([...input.files]); input.value = ''; });
+    drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+    drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+    drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); onFiles([...e.dataTransfer.files]); });
+  }
+
+  function rebuildShapes() {
+    const lines = [], points = [];
+    let bad = 0;
+    for (const f of state.files) {
+      for (const g of Core.groupLines(f.shape.lines, f.name.replace(/\.[^.]+$/, ''))) lines.push({ name: g.label, operator: '', color: g.color, parts: g.parts });
+      for (const p of f.shape.points) points.push(p);
+      bad += f.shape.bad;
+    }
+    state.groups = Core.groupLines(lines, '');
+    state.points = points;
+    state.selected = new Set(state.groups.length <= 5 ? state.groups.map(g => g.label) : []);
+    $('shapeInfo').textContent = state.files.length
+      ? `${state.files.map(f => f.name).join('、')}: 線 ${state.groups.length} 種類、駅の点 ${points.length} 個`
+        + (bad ? `。経緯度として読めない座標が ${bad} 個ありました (経緯度 (WGS84) のデータを使ってください)` : '')
+      : '';
+    renderLines();
+    schedule();
+  }
+  function renderLines() {
+    const box = $('lineList');
+    box.textContent = '';
+    $('lineBox').hidden = !state.groups.length;
+    for (const g of state.groups) {
+      const lab = document.createElement('label'), cb = document.createElement('input'), sw = document.createElement('span');
+      cb.type = 'checkbox'; cb.checked = state.selected.has(g.label);
+      cb.addEventListener('change', () => { cb.checked ? state.selected.add(g.label) : state.selected.delete(g.label); schedule(); });
+      sw.className = 'swatch'; sw.style.background = g.color || 'var(--preview-line)';
+      lab.append(cb, sw, document.createTextNode(g.label));
+      box.append(lab);
+    }
+  }
+  async function addShapeFiles(files) {
+    for (const f of files) {
+      try { state.files.push({ name: f.name, shape: Core.parseShape(await f.text()) }); }
+      catch (e) { alert(`${f.name} を読めません: ${e.message}`); }
+    }
+    rebuildShapes();
+  }
+  setupDrop($('dropShape'), $('fileShape'), $('btnShape'), addShapeFiles);
+  $('btnShapeClear').addEventListener('click', () => { state.files = []; rebuildShapes(); });
+  $('btnAllLines').addEventListener('click', () => { state.selected = new Set(state.groups.map(g => g.label)); renderLines(); schedule(); });
+  $('btnNoLines').addEventListener('click', () => { state.selected = new Set(); renderLines(); schedule(); });
+  $('btnTimetable').addEventListener('click', () => $('fileTimetable').click());
+  $('fileTimetable').addEventListener('change', async () => {
+    const f = $('fileTimetable').files[0];
+    if (f) { $('txtTimetable').value = await f.text(); schedule(); }
+    $('fileTimetable').value = '';
+  });
+  $('btnSample').addEventListener('click', () => {
+    if (!SAMPLE) return;
+    state.files = [{ name: '世田谷線の見本.geojson', shape: Core.parseShape(SAMPLE.shape) }];
+    $('txtTimetable').value = SAMPLE.timetable;
+    $('chkTranspose').checked = false;
+    rebuildShapes();
+  });
+
+  // ---------- GTFS ----------
+  const GTFS_FILES = new Set(['stops.txt', 'trips.txt', 'stop_times.txt', 'routes.txt', 'shapes.txt', 'calendar.txt', 'calendar_dates.txt']);
+  async function unzip(buf, into) {
+    const dv = new DataView(buf), dec = new TextDecoder('utf-8');
+    let e = buf.byteLength - 22;
+    while (e >= 0 && dv.getUint32(e, true) !== 0x06054b50) e--;
+    if (e < 0) throw new Error('zip として読めません');
+    const n = dv.getUint16(e + 10, true);
+    let p = dv.getUint32(e + 16, true);
+    for (let i = 0; i < n && dv.getUint32(p, true) === 0x02014b50; i++) {
+      const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true);
+      const nlen = dv.getUint16(p + 28, true), xlen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true), lho = dv.getUint32(p + 42, true);
+      const name = dec.decode(new Uint8Array(buf, p + 46, nlen)).split('/').pop().toLowerCase();
+      p += 46 + nlen + xlen + clen;
+      if (!GTFS_FILES.has(name)) continue;
+      const start = lho + 30 + dv.getUint16(lho + 26, true) + dv.getUint16(lho + 28, true);
+      const data = new Uint8Array(buf, start, csize);
+      if (method === 0) into[name] = dec.decode(data);
+      else if (method === 8) into[name] = await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text();
+      else throw new Error(name + ' の圧縮の形式に対応していません');
+    }
+  }
+  async function addGtfsFiles(files) {
+    $('gtfsInfo').textContent = '読み込み中…';
+    try {
+      const texts = {};
+      for (const f of files) {
+        const name = f.name.toLowerCase();
+        if (name.endsWith('.zip')) await unzip(await f.arrayBuffer(), texts);
+        else if (GTFS_FILES.has(name)) texts[name] = await f.text();
+      }
+      state.gtfs = Core.loadGtfs(texts);
+      state.routeSel = new Set(state.gtfs.routes.length <= 5 ? state.gtfs.routes.map(r => r.id) : []);
+      $('gtfsInfo').textContent = `路線 ${state.gtfs.routes.length}、便 ${state.gtfs.trips.length}、停留所 ${state.gtfs.stops.size}、形状 ${state.gtfs.shapes.size}`;
+    } catch (e) {
+      state.gtfs = null;
+      $('gtfsInfo').textContent = '読めません: ' + e.message;
+    }
+    renderRoutes();
+    schedule();
+  }
+  function renderRoutes() {
+    const box = $('routeList');
+    box.textContent = '';
+    $('gtfsBox').hidden = !state.gtfs;
+    if (!state.gtfs) return;
+    for (const r of state.gtfs.routes) {
+      const lab = document.createElement('label'), cb = document.createElement('input'), sw = document.createElement('span');
+      cb.type = 'checkbox'; cb.checked = state.routeSel.has(r.id);
+      cb.addEventListener('change', () => { cb.checked ? state.routeSel.add(r.id) : state.routeSel.delete(r.id); schedule(); });
+      sw.className = 'swatch'; sw.style.background = r.color || 'var(--preview-line)';
+      lab.append(cb, sw, document.createTextNode(r.name));
+      box.append(lab);
+    }
+  }
+  setupDrop($('dropGtfs'), $('fileGtfs'), $('btnGtfs'), addGtfsFiles);
+  $('btnAllRoutes').addEventListener('click', () => { state.routeSel = new Set(state.gtfs.routes.map(r => r.id)); renderRoutes(); schedule(); });
+  $('btnNoRoutes').addEventListener('click', () => { state.routeSel = new Set(); renderRoutes(); schedule(); });
+
+  // ---------- 作る ----------
+  const today = new Date();
+  $('optDate').value = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0');
+  let timer = 0;
+  function schedule() { clearTimeout(timer); timer = setTimeout(generate, 150); }
+  for (const el of document.querySelectorAll('textarea, #chkTranspose, section:nth-of-type(2) input, section:nth-of-type(2) select, #gtfsFrom, #gtfsTo, #gtfsMax')) {
+    el.addEventListener('input', schedule);
+    el.addEventListener('change', schedule);
+  }
+  function message(kind, text) {
+    const d = document.createElement('div');
+    d.className = 'msg ' + kind; d.textContent = text;
+    $('messages').append(d);
+  }
+  function generate() {
+    $('messages').textContent = '';
+    state.out = null;
+    stopPlay();
+    const date = $('optDate').value, tz = $('optTz').value.trim();
+    const tol = Math.max(0, Number($('optSimplify').value) || 0);
+    let res = null;
+    try {
+      if (!/^\d{4}-\d\d-\d\d$/.test(date)) throw new Error('日付を入れてください');
+      if (tz && !/^(Z|[+-]\d\d:\d\d)$/.test(tz)) throw new Error('時差は +09:00 の形で書いてください (空欄なら付けません)');
+      if (mode() === 'tt') {
+        const tt = Core.parseTimetable($('txtTimetable').value, $('chkTranspose').checked);
+        if (!state.files.length && !$('txtTimetable').value.trim()) { message('ok', '路線の形状と時刻表を入れると、ここに結果が出ます。「見本を入れる」で試せます。'); }
+        else if (!state.files.length) throw new Error('路線の形状のファイルを入れてください');
+        else if (!tt.trains.length) { tt.warnings.forEach(w => message('warn', w)); throw new Error('時刻表を入れてください (時刻のある駅が 2 つ以上の列車がありません)'); }
+        else {
+          const points = state.points.concat(Core.parseStationList($('txtStations').value));
+          res = Core.fromTimetable({ groups: state.groups.filter(g => state.selected.has(g.label)), points, trains: tt.trains, tol });
+          res.warnings = tt.warnings.concat(res.warnings);
+        }
+      } else if (!state.gtfs) message('ok', 'GTFS のファイルを入れると、ここに結果が出ます。');
+      else {
+        if (!state.routeSel.size) throw new Error('路線を選んでください');
+        const from = Core.parseClock($('gtfsFrom').value), to = Core.parseClock($('gtfsTo').value);
+        if (Number.isNaN(from) || Number.isNaN(to)) throw new Error('始発の時刻の範囲を 8:00 の形で書いてください');
+        res = Core.fromGtfs(state.gtfs, { routeIds: state.routeSel, date, from, to, maxTrips: Math.max(1, Number($('gtfsMax').value) || 100), tol });
+        if (!res.tracks.length) throw new Error('この日付・時刻の範囲に便がありません');
+      }
+    } catch (e) { message('err', e.message); res = null; }
+    $('resultBox').hidden = !res;
+    if (!res) return;
+    res.warnings.slice(0, 12).forEach(w => message('warn', w));
+    if (res.warnings.length > 12) message('warn', `ほかに ${res.warnings.length - 12} 件`);
+    const fmt = $('optFormat').value;
+    const out = Core.serialize(res, {
+      format: fmt, date, tz, tailMin: Number($('optTail').value), width: Number($('optWidth').value) || 4,
+      colorMode: $('optColor').value, oneColor: $('optOne').value, includeRoute: $('optRoute').checked, includeStations: $('optStations').checked,
+      title: '時刻表 ' + date,
+    });
+    out.format = fmt; out.date = date; out.tz = tz; out.tail = Number($('optTail').value) * 60;
+    state.out = out;
+    const chars = out.text.length;
+    $('stats').textContent = `列車 ${res.tracks.length} 本、点 ${out.points.toLocaleString()} 個、${chars.toLocaleString()} 字 (${Core.fmtClock(out.tmin)}〜${Core.fmtClock(out.tmax)})`;
+    if (out.points > 131072) message('err', '点が多すぎます (ワールドで描けるのは 131,072 点まで)。列車を減らすか、間引きを大きくしてください');
+    if (chars > 50000) message('warn', `${chars.toLocaleString()} 字あります。貼り付けでは読めません (5 万字まで)。ファイルを置いた URL で読み込んでください`);
+    else if (chars > 40000) message('warn', `${chars.toLocaleString()} 字あります。貼り付けると自分にだけ表示されます (全員に同期されるのは 4 万字まで)`);
+    $('outHead').textContent = out.text.slice(0, 3000) + (chars > 3000 ? '\n…' : '');
+    $('slider').value = 1000;
+    draw();
+  }
+
+  // ---------- プレビュー ----------
+  const canvas = $('preview'), ctx = canvas.getContext('2d');
+  function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+  function draw() {
+    const out = state.out;
+    if (!out) return;
+    const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    const see = p => { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; };
+    for (const tr of out.tracks) for (const c of tr.chunks) c.pts.forEach(see);
+    for (const r of out.routes) r.forEach(see);
+    const k = Math.cos((y0 + y1) * 0.5 * Math.PI / 180), pad = 24;
+    const s = Math.min((w - pad * 2) / Math.max((x1 - x0) * k, 1e-9), (h - pad * 2) / Math.max(y1 - y0, 1e-9));
+    const X = p => w / 2 + (p[0] - (x0 + x1) / 2) * k * s, Y = p => h / 2 - (p[1] - (y0 + y1) / 2) * s;
+    ctx.lineJoin = ctx.lineCap = 'round';
+    ctx.strokeStyle = css('--preview-line'); ctx.lineWidth = 1.5;
+    for (const r of out.routes) { ctx.beginPath(); r.forEach((p, i) => i ? ctx.lineTo(X(p), Y(p)) : ctx.moveTo(X(p), Y(p))); ctx.stroke(); }
+    ctx.fillStyle = css('--muted'); ctx.font = '11px system-ui, sans-serif';
+    for (const st of out.stations) {
+      const p = [st.lon, st.lat];
+      ctx.beginPath(); ctx.arc(X(p), Y(p), 3, 0, Math.PI * 2); ctx.fill();
+      if (out.stations.length <= 40) ctx.fillText(st.name, X(p) + 5, Y(p) - 4);
+    }
+    const T = out.tmin + (out.tmax - out.tmin) * Number($('slider').value) / 1000;
+    for (const tr of out.tracks) {
+      ctx.strokeStyle = ctx.fillStyle = tr.color; ctx.lineWidth = 3;
+      let head = null;
+      for (const c of tr.chunks) {
+        if (c.end !== null && T >= c.end) continue;
+        const pts = c.pts;
+        if (T < pts[0][2]) continue;
+        ctx.beginPath(); ctx.moveTo(X(pts[0]), Y(pts[0]));
+        head = pts[0];
+        for (let i = 1; i < pts.length; i++) {
+          if (pts[i][2] <= T) { ctx.lineTo(X(pts[i]), Y(pts[i])); head = pts[i]; continue; }
+          const f = (T - pts[i - 1][2]) / (pts[i][2] - pts[i - 1][2]);
+          head = [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * f, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * f];
+          ctx.lineTo(X(head), Y(head));
+          break;
+        }
+        ctx.stroke();
+      }
+      const all = tr.chunks, lastT = all[all.length - 1].pts[all[all.length - 1].pts.length - 1][2];
+      if (head && T < lastT) { ctx.beginPath(); ctx.arc(X(head), Y(head), 5, 0, Math.PI * 2); ctx.fill(); }
+    }
+    $('clock').textContent = Core.isoAt(out.date, '', T).replace('T', ' ') + (out.tz ? ' ' + out.tz : '');
+  }
+  function stopPlay() { if (state.playing) cancelAnimationFrame(state.playing); state.playing = 0; $('btnPlay').textContent = '▶ 再生'; }
+  $('btnPlay').addEventListener('click', () => {
+    if (state.playing) { stopPlay(); return; }
+    const sl = $('slider');
+    if (Number(sl.value) >= 1000) sl.value = 0;
+    let prev = performance.now(), v = Number(sl.value);
+    $('btnPlay').textContent = '⏸ 一時停止';
+    const tick = now => {
+      v += (now - prev) / 20000 * 1000; prev = now;
+      sl.value = Math.min(1000, v);
+      draw();
+      if (v >= 1000) { stopPlay(); return; }
+      state.playing = requestAnimationFrame(tick);
+    };
+    state.playing = requestAnimationFrame(tick);
+  });
+  $('slider').addEventListener('input', draw);
+  window.addEventListener('resize', draw);
+
+  // ---------- 出力 ----------
+  $('btnDownload').addEventListener('click', () => {
+    if (!state.out) return;
+    const kml = state.out.format === 'kml';
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([state.out.text], { type: kml ? 'application/vnd.google-earth.kml+xml' : 'application/geo+json' }));
+    a.download = kml ? 'timetable.kml' : 'timetable.geojson';
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+  $('btnCopy').addEventListener('click', async () => {
+    if (!state.out) return;
+    try { await navigator.clipboard.writeText(state.out.text); $('copied').textContent = 'コピーしました'; }
+    catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = state.out.text; document.body.append(ta); ta.select();
+      $('copied').textContent = document.execCommand('copy') ? 'コピーしました' : 'コピーできませんでした (ダウンロードを使ってください)';
+      ta.remove();
+    }
+    setTimeout(() => { $('copied').textContent = ''; }, 2500);
+  });
+  generate();
+})();
+</script>
+</body>
+</html>
