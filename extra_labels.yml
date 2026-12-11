@@ -1,5 +1,5 @@
 # extra_labels.yml - OpenMapTiles に無いラベルの元を、planetiler の独自スキーマ (generate-custom) で取り出す。
-# build_site.py が OpenMapTiles の MBTiles を作った後で、同じ元データ・同じ範囲で、都市の地域は z14 だけ、広域の地図は
+# build_site.py が OpenMapTiles の MBTiles を作った後で、同じ元データ・同じ範囲で、都市の地域は z13〜z14、広域の地図は
 # その地域のズーム (z7〜z11) で作り、タイルにレイヤーとしてつなぎ足す (merge_extra_layers)。ベイカー (vmt_bake.py の
 # extra_candidates) が読む。広域の地図の路線名と SA・PA はワールド側 Issue #104。
 # min_zoom は広域の地図のいちばん低いズーム (日本全体の z7) にしてある。作るズームは build_site.py が --minzoom / --maxzoom で決める

@@ -228,7 +228,8 @@ def _planetiler(region, tools, work, java_mem, out):
         minzoom = min(int(v) for v in region["zooms"].split("-"))
         add_extra_layers(region, tools, work, java_mem, osm, out, minzoom, maxzoom)
     elif maxzoom >= 14:
-        add_extra_layers(region, tools, work, java_mem, osm, out, 14, 14)
+        # 都市の床は全体の地図 (z13) と足元の詳細 (z14)。z13 にも SA・PA と路線名を載せる (ワールド側 Issue #137)
+        add_extra_layers(region, tools, work, java_mem, osm, out, 13, 14)
     return out
 
 
@@ -237,7 +238,7 @@ EXTRA_SCHEMA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extra_l
 
 def add_extra_layers(region, tools, work, java_mem, osm, out, minzoom, maxzoom):
     """OpenMapTiles に無いラベルの元 (SA・PA の点、鉄道の路線名の線。extra_labels.yml) を同じ元データ・範囲の
-    minzoom〜maxzoom で作り、out の同じタイルにレイヤーとしてつなぎ足す。都市の床は z14 だけ、広域の地図はその地域のズーム
+    minzoom〜maxzoom で作り、out の同じタイルにレイヤーとしてつなぎ足す。都市の床は z13〜z14、広域の地図はその地域のズーム
     (ワールド側 Issue #104)。"""
     extra = out[:-len(".mbtiles")] + ".extra.mbtiles"
     run(["java", f"-Xmx{java_mem}", "-jar", os.path.join(tools, "planetiler.jar"), "generate-custom",
