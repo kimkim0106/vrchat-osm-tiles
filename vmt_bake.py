@@ -151,13 +151,15 @@ POI_CATEGORIES = {
     # 高速の看板と同じ緑の長方形の札に白い字で出す (首都高の「三軒茶屋」のように IC も出口も付かない名前が多く、
     # 地名と見分けるため)。上下線・入口と出口の点が同じ名前で並ぶので、近くの同名は 1 つにする
     12: {"key": "expressway_facility", "title": "IC・JCT・SA・PA", "size": 11, "pri": 3.6, "margin": 8, "dedup": 1500.0,
-         "minz": 14},
+         "minz": 13},
     # 道路名 (Issue #86。transportation_name の線の名前。trunk〜secondary) と鉄道の路線名 (配信側の独自スキーマの
     # railname レイヤー = OSM の線路の way の name。貨物線も出す)。どちらも線の真ん中にまっすぐ置き、同じ名前は repeat 以内に置かない
+    # IC・JCT・SA・PA・道路名・路線名は都市の床の全体の地図 (z13) にも載せる (ワールド側 Issue #137。足元の詳細 (z14) だけだと、
+    # 足元の近くだけに出す「遠くのラベル」の設定が 1 倍ではほとんど効かず、広域の地図と出方がそろわなかった)
     13: {"key": "road_name", "title": "道路名", "size": 10, "pri": 4.4, "margin": 6, "dedup": 300.0, "repeat": 300,
-         "minz": 14},
+         "minz": 13},
     14: {"key": "rail_name", "title": "路線名", "size": 10, "pri": 3.8, "margin": 6, "dedup": 300.0, "repeat": 300,
-         "minz": 14},
+         "minz": 13},
     # 学校 (Issue #92。小中高・大学・専門学校と幼稚園・保育園)。思い出の場所を探せるように。公共施設より先に置く。
     # 幼稚園・保育園は数が多い (東京で学校より多い) ので、公共施設の後・宿泊と飲食の前に置く (pri_kindergarten。
     # 押し出すのが飲食店になるように)
@@ -1268,7 +1270,7 @@ def line_name_candidate(feat, cat, scale, z, tx, ty, cands, pri=None, size=None,
 
 def extra_candidates(decoded, z, tx, ty, cands, wide=False):
     """配信側が planetiler の独自スキーマで足したレイヤー (sapa = SA・PA の点、railname = 線路の線) の候補。
-    無いタイル (古い MBTiles、都市の床の z14 より下) では何もしない。
+    無いタイル (古い MBTiles、都市の床の z13 より下) では何もしない。
     wide なら広域の地図: ズームによらず WIDE_ROAD[12] と WIDE_LINE_NAME[14] の優先度で足す (路線名は日本語の名前だけ)。"""
     layer = decoded.get("sapa")
     if layer:
