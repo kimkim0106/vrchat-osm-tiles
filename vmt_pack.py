@@ -26,6 +26,12 @@ VRChat の Image Loading はシーン全体で 5 秒に 1 枚しか取れない�
 
 描く側は、シートのヘッダで色空間と上下反転を判定し、タイルを読むときだけ開始行を足す (VmtCore.cginc の row0)。
 
+タイルの形式 5 (vmt_bake.py --tile-format 5。VMT-DT v5) のシートは、次の所だけが違う (manifest の version は 3):
+  列 1 の形式バージョンは 3
+  行 1 / 行 2   i 番目のタイルの開始テクセル (シートの先頭から。行 x 2048 + 列) / テクセルの数
+  行 3..       タイルの列をすき間なく続けたもの (タイルは行の途中から始まる)。最後の行の余りは 0
+manifest の tiles[i] には row と col (開始テクセルの行と列) を足す。
+
 まとめ方: ズームごとに、タイルを Z 順 (Morton 順) に並べて詰める。近いタイルが同じシートに入り、
 z14 は同じ z13 の子 4 枚が並ぶ。足元から取る床マップでも、無駄に遠くのタイルを取りにくい。
 
@@ -41,11 +47,13 @@ import sys
 import numpy as np
 from PIL import Image
 
-from vmt_bake import MARK_BOTTOM, MARK_TOP, PROBE, RAMP_COL, TEX_W, MAX_H, ramp_value
+from vmt_bake import MARK_BOTTOM, MARK_TOP, PROBE, RAMP_COL, STRIP_FORMAT, TEX_W, MAX_H, ramp_value
 
 SHEET_VERSION = 2
+STREAM_VERSION = 3  # タイルの形式 5 (タイルをテクセルの列として続けて詰める)
 SHEET_HEADER_ROWS = 3
 SHEET_CAPACITY = MAX_H - SHEET_HEADER_ROWS - 1  # タイルに使える行数
+MAX_SHEET_TILES = TEX_W - 1  # 行 1・2 の一覧に書ける数 (最後の列は行タグ)
 
 
 def morton(x, y):
@@ -77,31 +85,35 @@ def plan_sheets(manifest):
     床マップは足元の base 3 x 3 の子 (detail 36 枚) を取るので、組を割らないほうが取るシートが少ない。
     """
     tiles = manifest["tiles"]
+    # 形式 5 はテクセルで、それより前は行で数える
+    stream = manifest.get("tileFormat") == STRIP_FORMAT
+    size = [t["texels"] if stream else t["height"] for t in tiles]
+    capacity = SHEET_CAPACITY * (TEX_W if stream else 1)
     sheets = []
     for lv in manifest["levels"]:
         groups = {}
         # そのズームのタイル (範囲の一部だけのこともある。VMT-DT v4 は持ち主の地域が持つタイルだけを焼く)
         for i in (i for i, t in enumerate(tiles) if t["z"] == lv["z"]):
             t = tiles[i]
-            if t["height"] > SHEET_CAPACITY:
-                sys.exit(f"タイル {i} の高さ {t['height']} がシートに入らない")
+            if size[i] > capacity:
+                sys.exit(f"タイル {i} の大きさ {size[i]} がシートに入らない")
             groups.setdefault((t["x"] >> 1, t["y"] >> 1), []).append(i)
         px0, py0 = lv["minX"] >> 1, lv["minY"] >> 1
         order = sorted(groups, key=lambda p: morton(p[0] - px0, p[1] - py0))
         cur, used = [], 0
         for p in order:
             members = sorted(groups[p], key=lambda i: (tiles[i]["y"], tiles[i]["x"]))
-            h = sum(tiles[i]["height"] for i in members)
-            if cur and used + h > SHEET_CAPACITY:
+            h = sum(size[i] for i in members)
+            if cur and (used + h > capacity or len(cur) + len(members) > MAX_SHEET_TILES):
                 sheets.append((lv["z"], cur))
                 cur, used = [], 0
-            if h > SHEET_CAPACITY:  # 子 4 枚で 1 枚に入らないときだけ、組を割る
+            if h > capacity:  # 子 4 枚で 1 枚に入らないときだけ、組を割る
                 for i in members:
-                    if used + tiles[i]["height"] > SHEET_CAPACITY:
+                    if used + size[i] > capacity:
                         sheets.append((lv["z"], cur))
                         cur, used = [], 0
                     cur.append(i)
-                    used += tiles[i]["height"]
+                    used += size[i]
                 continue
             cur.extend(members)
             used += h
@@ -110,12 +122,17 @@ def plan_sheets(manifest):
     return sheets
 
 
-def build_sheet(z, tiles, arrays):
+def build_sheet(z, tiles, arrays, texels=None):
+    """シートの画素と、タイルごとの開始行を返す。texels (タイルごとのテクセル数) を渡すと形式 5 のシートで、開始テクセルを返す。"""
     n = len(tiles)
-    h = SHEET_HEADER_ROWS + sum(arrays[i].shape[0] for i in tiles) + 1
+    if texels is not None:
+        data = -(-sum(texels[i] for i in tiles) // TEX_W)
+    else:
+        data = sum(arrays[i].shape[0] for i in tiles)
+    h = SHEET_HEADER_ROWS + data + 1
     sheet = np.zeros((h, TEX_W, 3), dtype=np.uint8)
     sheet[0, 0] = MARK_TOP
-    sheet[0, 1] = (SHEET_VERSION, 0, 0)
+    sheet[0, 1] = (SHEET_VERSION if texels is None else STREAM_VERSION, 0, 0)
     sheet[0, 2] = PROBE
     sheet[0, 3] = int24(n)
     sheet[0, 4] = (z, 0, 0)
@@ -126,6 +143,17 @@ def build_sheet(z, tiles, arrays):
     sheet[1, TEX_W - 1] = (0xA5, 1, 0x5A)
     sheet[2, TEX_W - 1] = (0xA5, 2, 0x5A)
     rows = {}
+    if texels is not None:
+        flat = sheet.reshape(-1, 3)
+        at = SHEET_HEADER_ROWS * TEX_W
+        for k, i in enumerate(tiles):
+            flat[at:at + texels[i]] = arrays[i].reshape(-1, 3)[:texels[i]]
+            sheet[1, k] = int24(at)
+            sheet[2, k] = int24(texels[i])
+            rows[i] = at
+            at += texels[i]
+        sheet[h - 1, 0] = MARK_BOTTOM
+        return sheet, rows
     r = SHEET_HEADER_ROWS
     for k, i in enumerate(tiles):
         a = arrays[i]
@@ -151,6 +179,8 @@ def main():
     if manifest.get("format") != "VMT-DT" or manifest.get("version") != 1:
         sys.exit("入力は VMT-DT 1 の manifest であること")
     tiles = manifest["tiles"]
+    stream = manifest.get("tileFormat") == STRIP_FORMAT
+    texels = [t["texels"] for t in tiles] if stream else None
     arrays = []
     for t in tiles:
         a = load_tile(os.path.join(args.src, t["png"]))
@@ -164,7 +194,7 @@ def main():
     tile_sheet = [None] * len(tiles)
     tile_row = [None] * len(tiles)
     for k, (z, members) in enumerate(plan_sheets(manifest)):
-        sheet, rows = build_sheet(z, members, arrays)
+        sheet, rows = build_sheet(z, members, arrays, texels)
         d = os.path.join(args.out, "sheets", str(z))
         os.makedirs(d, exist_ok=True)
         n_in_zoom = sum(1 for e in sheet_entries if e["z"] == z)
@@ -174,7 +204,11 @@ def main():
         back = np.asarray(Image.open(os.path.join(args.out, png)), dtype=np.uint8)
         for i in members:
             r = rows[i]
-            if not np.array_equal(back[r:r + arrays[i].shape[0]], arrays[i]):
+            if stream:
+                same = np.array_equal(back.reshape(-1, 3)[r:r + texels[i]], arrays[i].reshape(-1, 3)[:texels[i]])
+            else:
+                same = np.array_equal(back[r:r + arrays[i].shape[0]], arrays[i])
+            if not same:
                 sys.exit(f"{png}: タイル {i} が元と一致しない")
         entry = {"z": z, "png": png, "height": int(sheet.shape[0]), "tiles": members,
                  "pngBytes": os.path.getsize(os.path.join(args.out, png))}
@@ -195,10 +229,14 @@ def main():
     for i, t in enumerate(tiles):
         e = {k: v for k, v in t.items() if k not in ("png", "bin", "pngBytes", "binBytes")}
         e["sheet"] = tile_sheet[i]
-        e["row"] = tile_row[i]
+        if stream:
+            e.pop("height", None)  # 折り返した画像の行数。シートでは意味がない
+            e["row"], e["col"] = divmod(tile_row[i], TEX_W)
+        else:
+            e["row"] = tile_row[i]
         out_tiles.append(e)
     out = dict(manifest)
-    out["version"] = SHEET_VERSION
+    out["version"] = STREAM_VERSION if stream else SHEET_VERSION
     out["tileVersion"] = manifest["version"]
     out["tiles"] = out_tiles
     out["sheets"] = sheet_entries

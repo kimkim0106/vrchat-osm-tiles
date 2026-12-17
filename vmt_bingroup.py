@@ -97,8 +97,8 @@ def main():
     path = os.path.join(args.src, "manifest.json")
     with open(path, encoding="utf-8") as f:
         m = json.load(f)
-    if m.get("format") != "VMT-DT" or m.get("version") != 2:
-        sys.exit("入力は VMT-DT 2 (シート) の manifest であること")
+    if m.get("format") != "VMT-DT" or m.get("version") not in (2, 3):
+        sys.exit("入力は VMT-DT 2 か 3 (シート) の manifest であること")
     sheets = m["sheets"]
     for e in sheets:
         e.pop("binGroup", None)
