@@ -220,7 +220,8 @@ def tile_bounds(region):
     (ワールド側 Issue #55)。陸の地物は元データ (area) の範囲にあるものだけ。"""
     import math
     w, s, e, n = (float(v) for v in region["bbox"].split(","))
-    size = 1 << min(int(v) for v in region["zooms"].split("-"))
+    # 都市の地域が焼くのは z13 から (vmt_v4.CITY_ZOOMS)。zooms の 10 で決めると、作るタイルが 4 倍ほどになる
+    size = 1 << (min(int(v) for v in region["zooms"].split("-")) if region.get("wide") else 13)
     row = lambda lat: (1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * size
     lat = lambda y: math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * y / size))))
     pad = 1 / 16  # タイルに対する割合。焼く余白 (vmt_bake.py の QMIN = 256 / 4096) と同じ

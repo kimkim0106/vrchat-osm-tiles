@@ -5,7 +5,7 @@
 
 形式 5 は描く側 (ワールドのシェーダー VmtCore.cginc) と同じ式で解く。確かめること:
   - 種類 (色と線幅で比べる) の並び = 描く順
-  - 面: 面積 0 でない三角形の集まりが同じ
+  - 面: 面積 0 でない三角形の集まりが同じ (地色だけは別。形式 2 はタイルの縁まで、形式 5 は余白まで。ワールド側 Issue #55)
   - 線: 端が違う区間の集まりが同じ。隣とつながる端も同じ (形式 2 では、続く区間の端の法線が同じこと)
   - 字レコードが同じ
 """
@@ -110,8 +110,14 @@ def main():
         g5, l5 = decode5(t5[key][1], t5[key][0], pal)
         g2 = [g for g in g2 if g[1] or len(tris(g[2]))]
         assert [g[:2] for g in g2] == [g[:2] for g in g5], (key, "種類の並びが違う")
-        for (color, width, a), (_, _, b) in zip(g2, g5):
-            if width:
+        for i, ((color, width, a), (_, _, b)) in enumerate(zip(g2, g5)):
+            if i == 0:  # 地色 (スタイルの先頭)
+                lo, hi = (int(vb.quantize_pos(np.array(v))) for v in (vb.QMIN, vb.QMIN + vb.QRANGE - 2.0))
+                want = np.array([[lo, lo], [hi, lo], [lo, hi], [hi, hi]])
+                want = want[:, 0] << 12 | want[:, 1]
+                assert np.array_equal(tris(b), tris(want[[[0, 1, 2], [1, 2, 3]]])), (key, "地色の四角が余白まで無い")
+                count["tris"] += 2
+            elif width:
                 assert len(a) == len(b) and (a[:, :2] == b[:, :2]).all(), (key, color, "線の区間が違う")
                 joined = b[:-1, 3] == b[1:, 1]
                 count["segments"] += len(a)

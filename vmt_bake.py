@@ -2149,7 +2149,8 @@ def build_strips(layers, style, zoom):
     for sid, rule in enumerate(style):
         sid = rule.get("id", sid)
         if rule["type"] == "background":
-            out.append((sid, 0, [key(np.array([[0, 0], [EXTENT, 0], [0, EXTENT], [EXTENT, EXTENT]], dtype=np.float64)).tolist()]))
+            # ほかの面と同じく、縁の外の余白まで広げる (ワールド側 Issue #55)。縁ちょうどで終わると、MSAA で境目の画素に下敷きが透ける
+            out.append((sid, 0, [key(np.array([[lo, lo], [hi, lo], [lo, hi], [hi, hi]], dtype=np.float64)).tolist()]))
             continue
         layer = layers.get(rule["layer"])
         if not layer:
