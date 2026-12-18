@@ -214,6 +214,22 @@ def build_mbtiles(region, tools, work, java_mem):
             time.sleep(120 * attempt)
 
 
+def tile_bounds(region):
+    """planetiler の --bounds に渡す範囲。地域の bbox にかかるいちばん粗いズームのタイルを丸ごと覆い、タイルの外側の余白の分だけ広げる。
+    bbox のままだと、端のタイルは bbox の外の面が欠け、持ち主の違うタイルの境目に 1 画素のすき間が出る
+    (ワールド側 Issue #55)。陸の地物は元データ (area) の範囲にあるものだけ。"""
+    import math
+    w, s, e, n = (float(v) for v in region["bbox"].split(","))
+    # 都市の地域が焼くのは z13 から (vmt_v4.CITY_ZOOMS)。zooms の 10 で決めると、作るタイルが 4 倍ほどになる
+    size = 1 << (min(int(v) for v in region["zooms"].split("-")) if region.get("wide") else 13)
+    row = lambda lat: (1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * size
+    lat = lambda y: math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * y / size))))
+    pad = 1 / 16  # タイルに対する割合。焼く余白 (vmt_bake.py の QMIN = 256 / 4096) と同じ
+    x0, x1 = math.floor((w + 180.0) / 360.0 * size) - pad, math.floor((e + 180.0) / 360.0 * size) + 1 + pad
+    y0, y1 = math.floor(row(n)) - pad, math.floor(row(s)) + 1 + pad
+    return ",".join(f"{v:.6f}" for v in (x0 / size * 360.0 - 180.0, lat(y1), x1 / size * 360.0 - 180.0, lat(y0)))
+
+
 def _planetiler(region, tools, work, java_mem, out):
     osm_url, osm_path = fetch_osm(region["area"], work)
     # 元データを自分で取ったときは、その URL と置き場所を渡す (planetiler が Geofabrik の索引を引かないように)
@@ -221,7 +237,7 @@ def _planetiler(region, tools, work, java_mem, out):
     # 焼くズームより上は作らない (広域の地図は日本全体を z11 までにして速くする。都市は 14 で、planetiler の既定と同じ)
     maxzoom = max(int(v) for v in region["zooms"].split("-"))
     run(["java", f"-Xmx{java_mem}", "-jar", os.path.join(tools, "planetiler.jar"),
-         "--download", f"--area={region['area']}", f"--bounds={region['bbox']}", f"--maxzoom={maxzoom}", *osm,
+         "--download", f"--area={region['area']}", f"--bounds={tile_bounds(region)}", f"--maxzoom={maxzoom}", *osm,
          f"--download_dir={os.path.join(work, 'sources')}", f"--tmpdir={os.path.join(work, 'tmp')}",
          f"--output={out}", "--force"])
     if region.get("wide"):
@@ -242,7 +258,7 @@ def add_extra_layers(region, tools, work, java_mem, osm, out, minzoom, maxzoom):
     (ワールド側 Issue #104)。"""
     extra = out[:-len(".mbtiles")] + ".extra.mbtiles"
     run(["java", f"-Xmx{java_mem}", "-jar", os.path.join(tools, "planetiler.jar"), "generate-custom",
-         f"--schema={EXTRA_SCHEMA}", "--download", f"--area={region['area']}", f"--bounds={region['bbox']}",
+         f"--schema={EXTRA_SCHEMA}", "--download", f"--area={region['area']}", f"--bounds={tile_bounds(region)}",
          f"--minzoom={minzoom}", f"--maxzoom={maxzoom}", *osm,
          f"--download_dir={os.path.join(work, 'sources')}", f"--tmpdir={os.path.join(work, 'tmp')}",
          f"--output={extra}", "--force"])

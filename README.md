@@ -43,6 +43,10 @@ v2 までのワールドのシェーダーは POI を地名と区別できない
 共有の字のアトラスから Unicode の文字コードで引きます (下の「形式の版」)。また、地域をまたいで同じタイルを 1 回だけ焼いて 1 か所に置きます
 (下の「v4: 重複しない持ち方」)。
 
+タイルの形式 5 (VMT-DT v5。面も線も帯で持ち、行と PNG が v4 の 2〜3 割) は、`vmt_bake.py --tile-format 5` と `vmt_pack.py` で
+焼けますが、まだ配っていません (Actions と `vmt_v4.py` は形式 2 のまま)。形は `vmt_bake.py` の冒頭の「形式 5」、比べた記録は
+ワールド側の `docs/notes/34-tile-format-v5.md`。`check_strips.py` は、同じ元データの形式 2 と 5 のシートの中身が同じか確かめます。
+
 ## 地形 (標高)
 
 ワールドの床に起伏を付けるための標高も R2 に置きます (`vmt_terrain.py`、Actions は `terrain.yml`。タイルの配信とは別)。
@@ -251,6 +255,66 @@ v3 までは地域ごとに範囲のタイルを全部焼いていたので、�
 | miyazaki | 宮崎県 | 宮崎 | 県庁 (西へ 0.4 枚、北へ 0.4 枚) | kyushu | R2 |
 | kagoshima | 鹿児島県 | 鹿児島 | 県庁 (西へ 0.1 枚、北へ 0.0 枚) | kyushu | R2 |
 | naha | 沖縄県 | 那覇 | 県庁 (東へ 0.5 枚、南へ 0.1 枚) | kyushu | R2 |
+
+### v5: タイルの一覧から焼く
+
+v5 は、地域の切り替えをなくした 1 枚の地図 (ワールド側 Issue #74) のための版です。タイルの形式は 5 (`vmt_bake.py --tile-format 5`)。
+v4 までと違い、焼く範囲を `regions.json` の地域の四角ではなく、**タイルの一覧** (`tiles/japan-L.txt`) で決めます。
+焼き方は `vmt_v5.py` の冒頭、Actions は `.github/workflows/v5.yml` (手で動かしたときだけ動く。Pages には出さない)。
+**v4 までの焼き方・Release・R2 の `v4/` までのファイルには触れません** (置き場所は Release のタグ `v5` と R2 の `v5/` だけ)。
+
+- **一覧** (`tiles/japan-L.txt`、1 行 = `z y x0-x1 x0-x1 ...`): z7 (根) から z14 まで、兄弟 4 枚と親がそろった木。
+  今の一覧は「z7〜z10 は v4 の範囲、z11〜z14 は日本の陸地ぜんぶ」の 165,768 枚 (z11 2,956、z12 9,288、z13 32,128、z14 117,944)。
+  作るのはワールド側のリポジトリの道具です (人口と陸地のデータがそちらにある):
+  `python3 Tools/PopCoverage/z14_coverage.py --write-tiles L <ファイル>` → `python vmt_v5.py check --list <ファイル>` で確かめて置き換える。
+- **作り方はズームで決まる** (v4 と同じ): z7〜z11 は広域の作り方、z12 から上は都市の作り方。値は `vmt_v5.py` の `STYLES`。
+- **バッチ**: 一覧を祖先のタイルで分けたもの。広域 (z7〜z11) は z5 の祖先ごと (`w5-<x>-<y>`、16 個)、都市 (z12〜z14) は z7 の祖先ごと
+  (`c7-<x>-<y>`、44 個)。タイルはちょうど 1 つのバッチに入るので、同じタイルを 2 回焼きません。1 バッチ = Actions の 1 job =
+  Release の `<バッチ>.tar.gz`。Release にあるバッチは焼かないので、途中で止まっても続きから焼けます。
+- **元データ**: 全国の MBTiles を 1 本だけ作り (planetiler を z14 まで 1 回と、SA・PA と路線名のレイヤー)、どのバッチもそれから焼きます。
+- **手順** は v4 と同じ 3 段: 候補 (バッチを数組に分けて並行) → ラベルを置く (1 job) → 焼く (バッチごと)。
+- **後から一覧を広げるとき**: Release にあるバッチの持ち物 (`<バッチ>.own.json.gz`) と置いたラベル (`<バッチ>.labels.json.gz`) は変えず、
+  足したタイルだけを同じ祖先の新しいバッチ (`c7-113-50.2`) にして焼きます。
+- **配る形** (`vmt_v5.py publish`): `v5/sheets/<z>/<ハッシュ>.png`・`.bin` (シートごとの .bin は z13 だけ)、`v5/bingroups/<z>/<ハッシュ>.bin`、
+  `v5/batches/<バッチ>/manifest.json` (ワールド側の `Tools/SeamlessIndex/build_index.py --dist v5` が読む)、`v5/index.json`
+  (バッチの一覧と大きさ、行き先 = `regions.json` の地域の範囲)。**.bin は gzip にしません** (iOS の String Loading が gzip の .bin を受け取れないため。標高と同じ)。
+- **予備の Pages** に置くのは、z13 までの全部と、東京 (`PAGES_Z14_REGIONS`) の z14 のシートの PNG だけ (`publish --pages DIR`)。
+  manifest のシートに `"pages": true` が付きます。Pages に載せる手順 (`pages.yml` に組み込む) はまだありません。
+
+手元で狭い範囲を焼く (Java 21 以上):
+
+```bash
+python vmt_v5.py subset --roots 113/50,114/50 --out build/test.txt          # 根 (z7) を選んだ一覧
+python vmt_v5.py source --list build/test.txt --area kanto --tools build/tools --work build
+python vmt_v5.py candidates --list build/test.txt --mbtiles build/v5-source.mbtiles --tools build/tools --out build/v5/cands
+python vmt_v5.py labels --list build/test.txt --cands build/v5/cands --plans build/v5/plans --tools build/tools
+python vmt_v5.py bake --list build/test.txt --batch c7-113-50 --mbtiles build/v5-source.mbtiles --plans build/v5/plans --site site --tools build/tools --work build
+python vmt_v5.py publish --site site --r2 r2site --pages pagessite        # 配る形と、段ごとの大きさの表
+python vmt_v5.py upload r2site --dry-run                                  # R2 の v5/ に上げるものを数える (--dry-run を外すと上げる)
+```
+
+Actions で動かす (ワークフローのファイルが main に無いと動かせない。道具はブランチのものを使える):
+
+```bash
+gh workflow run v5.yml --ref v5-format -f list=tiles/test-kanto-east.txt -f area=kanto -f release=v5-test   # 試し (377 枚。Release v5-test に保存)
+gh workflow run v5.yml --ref v5-format                    # 全国を焼いて Release v5 に保存する (R2 には上げない)
+gh workflow run v5.yml --ref v5-format -f upload=true     # R2 の v5/ に上げる (焼いてあれば publish だけ動く)
+```
+
+### 標高タイルの木 (`terrain/v2/`)
+
+1 枚の地図用の標高は、同じ一覧から 4 分木のタイルで出します (`vmt_terrain.py tree`、Actions は `terrain-tree.yml`。手で動かしたときだけ動く)。
+行き先ごとの標高 (`terrain/v1/`) はそのまま残します。
+
+```
+<R2 の公開 URL>/terrain/v2/index.json                 索引 (段ごとの x / y / key / max。key が "" のタイルは海だけで置いていない)
+<R2 の公開 URL>/terrain/v2/tiles/<tz>/<ハッシュ>.bin   標高タイル (256 x 256 点、RGB24、196,608 バイト。名前は中身のハッシュ。gzip にしない)
+```
+
+- 標高タイル (tz, x, y) は地図のズーム tz + 2 のタイル 4 x 4 枚分。段は z3〜z11 (地図の z5〜z13 相当。z3・z4 は広い表示を少ない本数で覆うための段)。
+- 手元で: `python vmt_terrain.py tree OUT [--roots 113/50]` → `tree-check OUT` → `tree-upload OUT --dry-run` (上げるときは `--dry-run` を外し、R2 の環境変数を入れる)。
+- Actions: `gh workflow run terrain-tree.yml --ref v5-format` (焼いて確かめるだけ)。R2 に上げるのは `-f upload=true` を付けたときだけ。
+- ワールド側は索引を `Tools/SeamlessIndex/fetch_terrain.py` で取り込み、標高タイルの URL を地形の部品に焼き込みます。
 
 ### 広域の地図 (日本全体と地方ごと)
 

@@ -67,6 +67,24 @@
               列 12      字レコードのテクセル数 (4)
               列 13 / 14 塊 1 の字数 / 開始行 (塊 1 が無ければ開始行 0。字数 0 でも開始行があれば「その言語のラベルは無い」)
 
+形式 5 (--tile-format 5。VMT-DT v5。vrchat-osm の Issue #50・#74、docs/notes/34-tile-format-v5.md)。ラベルの字レコードの中身は形式 2 と同じで、
+面と線の持ち方と、タイルの外側が変わる。1 タイル = テクセルの 1 本の列 (行の途中から始まり、途中で終わる。番号はタイルの先頭から)。
+1 テクセル = 24 bit (R = 上位 8 bit):
+  0..15     ヘッダ。描く側は読まない (索引から渡す) が、焼いたものを確かめるのに使う
+              0 = (5, z, 0) / 1 = 四角形の数 / 2, 3 = タイル x, y / 4 = テクセルの総数 / 5, 6 = 言語の塊 0, 1 の字数 (0xFFFFFF = 塊が無い)
+  16..      表。四角形 16 個のかたまりごとに 2 テクセル
+              T0 = 種類 << 17 | 印 17 bit。印 k (0..15) = 四角形 k から新しい帯 (線なら折れ線) が始まる。
+                   印 16 = 次のかたまりの最初の四角形は、このかたまりの続きではない
+              T1 = かたまりの最初の点のテクセルの番号
+            かたまりは種類の順 (描く順) に並び、種類をまたがない。余った四角形は最後の点を繰り返して面積 0 にする
+  次に      字レコード。言語の塊ごとに、字数 N として T0 を N 個、T1 を N 個、T2、T3 (形式 2 の 4 テクセルを区画に分けたもの)
+  最後に    点。1 点 = 1 テクセル。12 bit の x, y を R = x の上位 8 bit、G = y の上位 8 bit、B = x の下位 4 bit << 4 | y の下位 4 bit
+              面: 四角形 q の 4 点 = 始まり + 2 (q + 印 1..q の数) から続く 4 点。三角形は (0, 1, 2) と (1, 2, 3)
+              線: 区間 q の端 a = 始まり + q + 印 1..q の数、b = a + 1。前の点は印 q が 0、次の点は印 q + 1 が 0 のときだけある。
+                  太さとつなぎ目 (miter。長さは MITER_LIMIT まで) は描く側が作る
+  種類の色と線幅はタイルに持たない。manifest の palette (種類の番号 = 内蔵のスタイルの並び。広域の地図でも同じ番号) に書く。
+  tiles/z/x/y.png は、この列を幅 2048 に折り返して最後の行を 0 で埋めたもの (vmt_pack.py が texels の分だけをシートに続けて詰める)
+
 座標は MVT のタイル単位 (extent 4096)。[-256, 4352) を 12bit に量子化する。
 アルファは使わない (PNG は RGB、.bin は A = 255 固定)。
 """
@@ -109,6 +127,14 @@ LABEL_SPREAD = 4.0       # 距離画像が表す距離の幅 (px)。字の大き
 # 1 段に並べる字数。u (マスの右端を含む) は 2048 未満でなければならない (2048 以上は縁取りフラグと区別できない) ので、
 # マスが 2048 をちょうど割り切るときは 1 つ減らす (32 px なら 63 字)
 LABEL_COLS = (TEX_W - 1) // LABEL_CELL
+# 形式 5
+STRIP_FORMAT = 5
+STRIP_HEAD = 16            # タイルのヘッダのテクセル数
+STRIP_QUADS = 16           # 1 かたまりの四角形の数
+STRIP_STYLE_SHIFT = 17     # 表の T0 で、種類の番号の下にある印のビット数
+STRIP_MAX_STYLES = 64      # 描く側の色の配列の大きさ
+STRIP_VERTS_PER_CHUNK = 131072  # プールメッシュ 1 枚で描ける頂点数 (四角形 32768 個。VERTS_PER_CHUNK と同じ 65536 三角形)
+NO_BLOCK = 0xFFFFFF        # 言語の塊が無い
 LABEL_VERTS_PER_POOL = 16380  # ラベル用プールメッシュの頂点数の既定 (Unity の地名の入れ物の段階が 15 なので 90 の倍数。--label-verts で変える)
 LABEL_STRIDE = 4         # ラベル頂点 1 つのテクセル数 (形式 2 では字レコード 1 つのテクセル数)
 MAX_LANGS = 2            # 形式 2 の言語の塊の数の上限 (ヘッダ列 9..10 と 13..14)
@@ -879,12 +905,8 @@ def polygon_triangles(rings, scale, lo, hi):
     return np.concatenate(out)
 
 
-def line_records(lines, scale, lo, hi):
-    """折れ線を四角形に展開する。戻り値は (n*3, 4) = x, y, nx, ny。
-
-    法線は miter ベクトル (長さは MITER_LIMIT まで)。線幅はシェーダーが掛ける。
-    """
-    out = []
+def line_paths(lines, scale, lo, hi):
+    """折れ線を範囲で切り、続く同じ点を除いた点の列 (2 点以上) を返す。"""
     for raw in lines:
         pts0 = [(p[0] * scale, p[1] * scale) for p in raw]
         if any(not (lo <= p[0] <= hi and lo <= p[1] <= hi) for p in pts0):
@@ -896,32 +918,40 @@ def line_records(lines, scale, lo, hi):
             for p in seg[1:]:
                 if p != pts[-1]:
                     pts.append(p)
-            if len(pts) < 2:
-                continue
-            p = np.array(pts, dtype=np.float64)
-            d = p[1:] - p[:-1]
-            ln = np.hypot(d[:, 0], d[:, 1])
-            d = d / ln[:, None]
-            sn = np.stack([-d[:, 1], d[:, 0]], axis=1)  # 区間の左法線
-            n = len(p)
-            vn = np.zeros((n, 2))
-            vn[0] = sn[0]
-            vn[-1] = sn[-1]
-            if n > 2:
-                m = sn[:-1] + sn[1:]
-                ml = np.hypot(m[:, 0], m[:, 1])
-                good = ml > 1e-6
-                m[good] = m[good] / ml[good, None]
-                m[~good] = sn[1:][~good]
-                cosv = np.clip((m * sn[1:]).sum(axis=1), 1.0 / MITER_LIMIT, 1.0)
-                vn[1:-1] = m / cosv[:, None]
-            a, b = p[:-1], p[1:]
-            na, nb = vn[:-1], vn[1:]
-            quad = np.stack([
-                np.concatenate([a, na], axis=1), np.concatenate([a, -na], axis=1), np.concatenate([b, nb], axis=1),
-                np.concatenate([a, -na], axis=1), np.concatenate([b, -nb], axis=1), np.concatenate([b, nb], axis=1),
-            ], axis=1)
-            out.append(quad.reshape(-1, 4))
+            if len(pts) >= 2:
+                yield np.array(pts, dtype=np.float64)
+
+
+def line_records(lines, scale, lo, hi):
+    """折れ線を四角形に展開する。戻り値は (n*3, 4) = x, y, nx, ny。
+
+    法線は miter ベクトル (長さは MITER_LIMIT まで)。線幅はシェーダーが掛ける。
+    """
+    out = []
+    for p in line_paths(lines, scale, lo, hi):
+        d = p[1:] - p[:-1]
+        ln = np.hypot(d[:, 0], d[:, 1])
+        d = d / ln[:, None]
+        sn = np.stack([-d[:, 1], d[:, 0]], axis=1)  # 区間の左法線
+        n = len(p)
+        vn = np.zeros((n, 2))
+        vn[0] = sn[0]
+        vn[-1] = sn[-1]
+        if n > 2:
+            m = sn[:-1] + sn[1:]
+            ml = np.hypot(m[:, 0], m[:, 1])
+            good = ml > 1e-6
+            m[good] = m[good] / ml[good, None]
+            m[~good] = sn[1:][~good]
+            cosv = np.clip((m * sn[1:]).sum(axis=1), 1.0 / MITER_LIMIT, 1.0)
+            vn[1:-1] = m / cosv[:, None]
+        a, b = p[:-1], p[1:]
+        na, nb = vn[:-1], vn[1:]
+        quad = np.stack([
+            np.concatenate([a, na], axis=1), np.concatenate([a, -na], axis=1), np.concatenate([b, nb], axis=1),
+            np.concatenate([a, -na], axis=1), np.concatenate([b, -nb], axis=1), np.concatenate([b, nb], axis=1),
+        ], axis=1)
+        out.append(quad.reshape(-1, 4))
     if not out:
         return np.zeros((0, 4))
     return np.concatenate(out)
@@ -1566,6 +1596,9 @@ def _cluster(points, limit):
     return list(groups.values())
 
 
+MERGE_GRID_MIN = 64  # 同名の候補がこれより少なければ総当たりで調べる (merge_labels)
+
+
 def merge_labels(cands, unit_m, z=None, fixed=()):
     """「永田町一丁目」「永田町二丁目」のような丁目違いを近いものどうし 1 つの町名にまとめ (位置は平均)、
     近くにある同名の地名は優先度の高い 1 つだけ残す。タイルをまたいでも行う。
@@ -1594,24 +1627,62 @@ def merge_labels(cands, unit_m, z=None, fixed=()):
             merged["y"] = sum(c["y"] for c in group) / len(group)
             out.append(merged)
     # 同じ種類の中では、近くに同名の点が多いもの (駅なら乗り入れる路線が多いもの) を先に置く
+    # 同名の集まりが大きいとき (全国のコンビニは 1 つの名前で 2 万件ほど) は、総当たりの代わりに格子で近くだけを調べる。
+    # 調べる式と順番は同じなので、結果は総当たりと同じ (格子の 1 マスは、その名前の limit の最大。隣のマスまで見れば足りる)
+    def limit_of(c):
+        return (LABEL_DEDUP_M if c["cat"] == 0 else c.get("dedup", POI_CATEGORIES[c["cat"]]["dedup"])) / unit(c)
+
     groups = {}
     for c in out:
-        groups.setdefault((c["cat"], "".join(c["name"].split())), []).append(c)
-    for (cat, _), members in groups.items():
-        for c in members:
-            limit = (LABEL_DEDUP_M if cat == 0 else c.get("dedup", POI_CATEGORIES[cat]["dedup"])) / unit(c)
-            c["lines"] = sum(1 for d in members if math.hypot(d["x"] - c["x"], d["y"] - c["y"]) <= limit)
+        groups.setdefault((c["cat"], "".join(c["name"].split())), []).append(c)  # 空白の有無の違いは同名とみなす
+    cells = {}  # (種類, 名前) -> 格子の 1 マス (その名前の候補の limit の最大)
+    for key, members in groups.items():
+        limits = [limit_of(c) for c in members]
+        cell = cells[key] = max(limits)
+        if len(members) < MERGE_GRID_MIN or cell <= 0:
+            for c, limit in zip(members, limits):
+                c["lines"] = sum(1 for d in members if math.hypot(d["x"] - c["x"], d["y"] - c["y"]) <= limit)
+            continue
+        grid = {}
+        for d in members:
+            grid.setdefault((int(d["x"] // cell), int(d["y"] // cell)), []).append(d)
+        for c, limit in zip(members, limits):
+            gx, gy = int(c["x"] // cell), int(c["y"] // cell)
+            c["lines"] = sum(1 for ix in (gx - 1, gx, gx + 1) for iy in (gy - 1, gy, gy + 1) for d in grid.get((ix, iy), ())
+                             if math.hypot(d["x"] - c["x"], d["y"] - c["y"]) <= limit)
     out.sort(key=lambda c: (c["pri"], -c["lines"] if c["cat"] else 0, c["rank"], c["name"], c["x"], c["y"]))
     kept = []
-    seen = {}  # (種類, 名前) -> 残したものの位置。駅と地名が同名でも、種類が違えば両方残す (片方を消して出せるように)
+    # (種類, 名前) -> [残したものの位置, 同じ位置を入れた格子 (少ないうちは None)]。
+    # 駅と地名が同名でも、種類が違えば両方残す (片方を消して出せるように)
+    seen = {}
+
+    def remember(key, x, y):
+        e = seen.setdefault(key, [[], None])
+        e[0].append((x, y))
+        cell = cells.get(key, 0)
+        if e[1] is not None:
+            e[1].setdefault((int(x // cell), int(y // cell)), []).append((x, y))
+        elif len(e[0]) >= MERGE_GRID_MIN and cell > 0:
+            e[1] = {}
+            for px, py in e[0]:
+                e[1].setdefault((int(px // cell), int(py // cell)), []).append((px, py))
+
     for c in fixed:
-        seen.setdefault((c["cat"], "".join(c["name"].split())), []).append((c["x"], c["y"]))
+        remember((c["cat"], "".join(c["name"].split())), c["x"], c["y"])
     for c in out:
-        limit = (LABEL_DEDUP_M if c["cat"] == 0 else c.get("dedup", POI_CATEGORIES[c["cat"]]["dedup"])) / unit(c)
-        same = seen.setdefault((c["cat"], "".join(c["name"].split())), [])  # 空白の有無の違いは同名とみなす
-        if any(math.hypot(x - c["x"], y - c["y"]) <= limit for x, y in same):
-            continue
-        same.append((c["x"], c["y"]))
+        limit = limit_of(c)
+        key = (c["cat"], "".join(c["name"].split()))
+        e = seen.get(key)
+        if e is not None:
+            if e[1] is None:
+                near = e[0]
+            else:
+                cell = cells[key]
+                gx, gy = int(c["x"] // cell), int(c["y"] // cell)
+                near = (p for ix in (gx - 1, gx, gx + 1) for iy in (gy - 1, gy, gy + 1) for p in e[1].get((ix, iy), ()))
+            if any(math.hypot(x - c["x"], y - c["y"]) <= limit for x, y in near):
+                continue
+        remember(key, c["x"], c["y"])
         kept.append(c)
     return kept
 
@@ -2038,6 +2109,166 @@ def build_texture(records, style, z, x, y, labels=None, atlas=None, blocks=None)
     return tex
 
 
+# ---------------------------------------------------------------- 形式 5 (面も線も帯で持つ)
+
+def pack_points(q):
+    """量子化した点 (n, 2) を 24 bit にする。上位 8 bit ずつと下位 4 bit ずつに分ける (PNG が縮みやすい)。"""
+    x, y = q[:, 0], q[:, 1]
+    return ((x >> 4) << 16) | ((y >> 4) << 8) | ((x & 15) << 4) | (y & 15)
+
+
+def triangle_strips(tri):
+    """同じ種類の三角形 (n, 3, 2) (量子化した点) を、辺を共有するものどうし帯につなぐ。戻り値は点 (x << 12 | y) の列のリスト。
+    三角形 i = 点 i, i+1, i+2。どの列も点の数は偶数 (三角形が奇数個なら最後の点を繰り返す)。面積 0 の三角形は捨てる。
+    同じ種類は同じ色で不透明なので、種類の中の順番は絵に影響しない。隣の少ない三角形から、伸ばせる向きのうち一番長いものを採る。"""
+    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+    area = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    tri = tri[area != 0]
+    n = len(tri)
+    if n == 0:
+        return []
+    keys = (tri[:, :, 0] << 12) | tri[:, :, 1]
+    v = keys.reshape(-1)
+    nxt = np.roll(keys, -1, axis=1).reshape(-1)
+    edge = (np.minimum(v, nxt) << 24) | np.maximum(v, nxt)
+    order = np.argsort(edge, kind="stable")
+    k = edge[order]
+    # 同じ辺が続く所を 2 つずつ組にする (mate[辺] = 向かいの三角形の辺)
+    at = np.arange(len(k))
+    first = np.concatenate([[True], k[1:] != k[:-1]])
+    idx = at - np.maximum.accumulate(np.where(first, at, 0))
+    m = np.flatnonzero((idx[1:] % 2 == 1) & (k[1:] == k[:-1]))
+    mate = np.full(3 * n, -1, dtype=np.int64)
+    mate[order[m]] = order[m + 1]
+    mate[order[m + 1]] = order[m]
+    deg = (mate.reshape(-1, 3) >= 0).sum(axis=1)
+    todo = np.argsort(deg, kind="stable").tolist()
+    V, M = v.tolist(), mate.tolist()
+    used = bytearray(n)
+    out = []
+    for t in todo:
+        if used[t]:
+            continue
+        best, best_score = None, -9.0
+        for e in (0, 1, 2):  # 最初に出る辺 (p, q)。o は向かいの点
+            p, q, o = V[3 * t + e], V[3 * t + (e + 1) % 3], V[3 * t + (e + 2) % 3]
+            for pts in ([o, p, q], [o, q, p]):
+                path, seen, h, last = [t], {t}, 3 * t + e, pts[2]
+                while True:
+                    g = M[h]
+                    if g < 0 or used[g // 3] or g // 3 in seen:
+                        break
+                    u, j = g // 3, g % 3
+                    d = V[3 * u + (j + 2) % 3]
+                    pts.append(d)
+                    path.append(u)
+                    seen.add(u)
+                    h = 3 * u + (j + 1) % 3  # 次は、点 last と d の辺から出る
+                    if V[h] != last:
+                        h = 3 * u + (j + 2) % 3
+                    last = d
+                # 三角形 2 つで四角形 1 つになるので、奇数の帯は 1.5 個短いものとして比べる (描く四角形が 1 割ほど減る)
+                score = len(path) - 1.5 * (len(path) & 1)
+                if score > best_score:
+                    best, best_score = (pts, path), score
+            if M[3 * t] < 0 and M[3 * t + 1] < 0 and M[3 * t + 2] < 0:
+                break
+        pts, path = best
+        for u in path:
+            used[u] = 1
+        if len(pts) % 2:
+            pts.append(pts[-1])
+        out.append(pts)
+    return out
+
+
+def build_strips(layers, style, zoom):
+    """スタイルの順に、[(種類の番号, 1 = 線 / 0 = 面, 点 (x << 12 | y) の列のリスト)] を作る。"""
+    lo, hi = QMIN, QMIN + QRANGE - 2.0
+    key = lambda p: (quantize_pos(p[:, 0]) << 12) | quantize_pos(p[:, 1])
+    out, stats = [], {}
+    for sid, rule in enumerate(style):
+        sid = rule.get("id", sid)
+        if rule["type"] == "background":
+            # ほかの面と同じく、縁の外の余白まで広げる (ワールド側 Issue #55)。縁ちょうどで終わると、MSAA で境目の画素に下敷きが透ける
+            out.append((sid, 0, [key(np.array([[lo, lo], [hi, lo], [lo, hi], [hi, hi]], dtype=np.float64)).tolist()]))
+            continue
+        layer = layers.get(rule["layer"])
+        if not layer:
+            continue
+        scale = EXTENT / float(layer["extent"])
+        feats = [f for f in layer["features"] if _rule_matches(rule, f["props"], f["type"], zoom)]
+        if rule["type"] == "fill":
+            parts = [t for t in (polygon_triangles(f["geom"], scale, lo, hi) for f in feats) if len(t)]
+            runs = triangle_strips(quantize_pos(np.concatenate(parts)).reshape(-1, 3, 2)) if parts else []
+        else:
+            runs = []
+            for f in feats:
+                for p in line_paths(f["geom"], scale, lo, hi):
+                    q = key(p)
+                    q = q[np.concatenate([[True], q[1:] != q[:-1]])]  # 量子化して同じ点になった所を除く
+                    if len(q) >= 2:
+                        runs.append(q.tolist())
+        if runs:
+            out.append((sid, int(rule["type"] == "line"), runs))
+            stats[rule["name"]] = len(runs)
+    return out, stats
+
+
+def strip_texels(groups, z, x, y, blocks):
+    """build_strips の結果と言語ごとの字レコード (n, 9) のリストから、形式 5 のタイルの列 (24 bit の整数) と四角形の数を作る。"""
+    table, points, npt = [], [], 0
+    for sid, line, runs in groups:
+        step, tail = (1, 1) if line else (2, 2)  # 四角形 1 つで進む点の数と、帯の最後に余分に要る点の数
+        starts = np.concatenate([np.array([1] + [0] * ((len(r) - tail) // step - 1), dtype=np.int64) for r in runs])
+        pts = np.concatenate([np.asarray(r, dtype=np.int64) for r in runs])
+        pad = -len(starts) % STRIP_QUADS
+        if pad:  # 余った四角形は、最後の点だけの帯 (面積 0)
+            starts = np.concatenate([starts, [1], np.zeros(pad - 1, dtype=np.int64)])
+            pts = np.concatenate([pts, np.full(pad * step + tail, pts[-1])])
+        before = np.cumsum(starts) - starts[0]
+        first = npt + step * np.arange(len(starts)) + tail * before
+        s = starts.reshape(-1, STRIP_QUADS)
+        follow = np.concatenate([s[1:, 0], [1]])
+        flags = (s << np.arange(STRIP_QUADS)).sum(axis=1) | (follow << STRIP_QUADS)
+        table.append(np.stack([(sid << STRIP_STYLE_SHIFT) | flags, first[::STRIP_QUADS]], axis=1))
+        points.append(pts)
+        npt += len(pts)
+    table = np.concatenate(table)
+    pts = np.concatenate(points)
+    labels = []
+    for b in blocks:
+        t = encode_glyph_records(b).astype(np.int64)
+        labels.append(((t[:, 0] << 16) | (t[:, 1] << 8) | t[:, 2]).reshape(-1, LABEL_STRIDE).T.reshape(-1))
+    start = STRIP_HEAD + table.size + sum(len(v) for v in labels)
+    table[:, 1] += start
+    quads = len(table) * STRIP_QUADS
+    head = np.zeros(STRIP_HEAD, dtype=np.int64)
+    head[:7] = ((STRIP_FORMAT << 16) | (z << 8), quads, x, y, start + npt, len(blocks[0]), len(blocks[1]) if len(blocks) > 1 else NO_BLOCK)
+    return np.concatenate([head, table.reshape(-1)] + labels + [pack_points(np.stack([pts >> 12, pts & 4095], axis=1))]), quads
+
+
+def texels_to_rows(v):
+    """24 bit の列を、幅 TEX_W に折り返した画素 (H, TEX_W, 3) にする。最後の行の余りは 0。"""
+    v = np.concatenate([v, np.zeros(-len(v) % TEX_W, dtype=np.int64)])
+    return np.stack([v >> 16, (v >> 8) & 255, v & 255], axis=1).astype(np.uint8).reshape(-1, TEX_W, 3)
+
+
+def rows_to_texels(a):
+    a = np.asarray(a, dtype=np.int64).reshape(-1, 3)
+    return (a[:, 0] << 16) | (a[:, 1] << 8) | a[:, 2]
+
+
+def palette(style):
+    """種類の番号ごとの色と線幅 (manifest の palette。描く側が配列にしてシェーダーに渡す)。"""
+    out = []
+    for i, rule in enumerate(style):
+        line = rule["type"] == "line"
+        out.append({"id": i, "name": rule["name"], "color": rule["color"], "line": line,
+                    "width": max(1, min(255, int(round(rule.get("width", 1.0) * 8)))) if line else 0})  # 線幅は 1/8 px @512px タイル
+    return out
+
+
 def write_png(path, tex):
     from PIL import Image
     Image.fromarray(tex, "RGB").save(path, optimize=True)
@@ -2077,6 +2308,17 @@ def read_tile(db, z, x, y):
 def bake_tile(db, style, z, x, y, planned=None):
     data = read_tile(db, z, x, y)
     layers = decode_mvt(data) if data else {}
+    if LABEL_CONFIG["format"] == STRIP_FORMAT:
+        groups, stats = build_strips(layers, style, z)
+        used, blocks, counts = set(), [], []
+        for li in range(len(LABEL_CONFIG["langs"])):
+            recs, count = build_glyph_labels((planned or {}).get(li), z, x, y, used)
+            blocks.append(recs)
+            counts.append(count)
+        texels, quads = strip_texels(groups, z, x, y, blocks)
+        stats.update(_labels=counts[0], _labelsByLang=counts, _glyphsByLang=[len(b) for b in blocks],
+                     _sharedGlyphs="".join(sorted(used)), _quads=quads, _texels=len(texels))
+        return texels_to_rows(texels), None, stats
     records, stats = build_records(layers, style, z)
     # 文字アトラスに使える行 = 高さの上限 - ヘッダ類 - 頂点レコード - ラベル頂点 (プールいっぱいのとき) - 末尾の行
     data_rows = (2 * len(records) + TEX_W - 1) // TEX_W
@@ -2104,6 +2346,20 @@ def bake_tile(db, style, z, x, y, planned=None):
     return tex, records, stats
 
 
+def strip_info(z, x, y, stats, tex):
+    """形式 5 のタイルの manifest の 1 件。vertices と labelVertices は、索引ありのメッシュ (四角形 1 つ = 頂点 4 つ) で数える
+    (字 1 つは縁取りと本体の四角形 2 つ)。texels = タイルの列の長さ。"""
+    quads, glyphs = stats["_quads"], stats["_glyphsByLang"]
+    return {
+        "z": z, "x": x, "y": y, "png": f"tiles/{z}/{x}/{y}.png",
+        "quads": quads, "vertices": quads * 4, "triangles": quads * 2, "texels": stats["_texels"], "height": int(tex.shape[0]),
+        "chunks": max(1, -(-quads * 4 // STRIP_VERTS_PER_CHUNK)),
+        "labels": stats["_labels"], "labelsByLang": stats["_labelsByLang"],
+        "glyphsByLang": glyphs, "labelVertices": 8 * max(glyphs),
+        "binBytes": tex.size, "_sharedGlyphs": stats["_sharedGlyphs"],
+    }
+
+
 _worker = {}
 
 
@@ -2118,8 +2374,9 @@ def _worker_bake(job):
     """1 タイルを焼いてファイルに書き、manifest 用の情報を返す。"""
     z, tx, ty = job
     tex, records, stats = bake_tile(_worker["db"], _worker["style"], z, tx, ty, _worker["plan"].get(job))
-    n = len(records)
-    info = {
+    strip = "_quads" in stats
+    n = stats["_quads"] * 6 if strip else len(records)
+    info = strip_info(z, tx, ty, stats, tex) if strip else {
         "z": z, "x": tx, "y": ty,
         "png": f"tiles/{z}/{tx}/{ty}.png", "bin": f"tiles/{z}/{tx}/{ty}.bin",
         "vertices": n, "triangles": n // 3, "height": int(tex.shape[0]),
@@ -2127,7 +2384,7 @@ def _worker_bake(job):
         "labels": stats["_labels"], "labelVertices": stats["_labelVertices"],
         "binBytes": tex.shape[0] * TEX_W * 4,
     }
-    if "_labelsByLang" in stats:
+    if "_labelsByLang" in stats and not strip:
         info["labelsByLang"] = stats["_labelsByLang"]
         info["labelVerticesByLang"] = stats["_labelVerticesByLang"]
         info["_sharedGlyphs"] = stats["_sharedGlyphs"]  # manifest の sharedGlyphs にまとめる
@@ -2142,7 +2399,7 @@ def _worker_bake(job):
     os.makedirs(d, exist_ok=True)
     png = os.path.join(d, f"{ty}.png")
     write_png(png, tex)
-    if not _worker["no_bin"]:
+    if not _worker["no_bin"] and not strip:
         write_raw(os.path.join(d, f"{ty}.bin"), tex)
     info["pngBytes"] = os.path.getsize(png)
     print(f"z{z} {tx}/{ty}: {n // 3:7d} tris, {stats['_labels']:3d} labels, {tex.shape[0]:4d} rows, "
@@ -2176,8 +2433,8 @@ def main(argv=None):
                     help="境界線はこの admin_level の陸上の線だけ描く (海の上の線と係争中の線は描かない)。例: 4")
     ap.add_argument("--label-verts", type=int, default=LABEL_VERTS_PER_POOL,
                     help=f"1 タイルのラベル頂点の上限 (既定 {LABEL_VERTS_PER_POOL}。90 の倍数)。Unity の地名の入れ物の最大と合わせる")
-    ap.add_argument("--tile-format", type=int, default=1, choices=(1, 2),
-                    help="タイルの形式。2 = ラベルの字を Unicode の文字コードで持ち (ワールドの共有の字のアトラスから読む)、言語ごとの塊 (--langs) にする (v4)")
+    ap.add_argument("--tile-format", type=int, default=1, choices=(1, 2, STRIP_FORMAT),
+                    help="タイルの形式。5 = 2 のラベルのまま、面も線も帯で持つ (v5。PNG だけ)。2 = ラベルの字を Unicode の文字コードで持ち (ワールドの共有の字のアトラスから読む)、言語ごとの塊 (--langs) にする (v4)")
     ap.add_argument("--langs", default=None, metavar="L[,L]",
                     help="形式 2 のラベルの言語の塊 (例: ja,en。最大 2)。省略時は --lang だけ。広域の地図 (--wide-labels) は最初の言語だけ")
     ap.add_argument("--tiles", default=None, metavar="JSON",
@@ -2199,7 +2456,11 @@ def main(argv=None):
         z0, z1 = [int(v) for v in args.zooms.split("-")]
     else:
         z0 = z1 = int(args.zooms)
-    style = load_style(args.style)
+    # 種類の番号は、広域の地図で一部の種類を除いても変えない (形式 5 の色の表を全タイルで共通にするため)
+    style = [dict(rule, id=i) for i, rule in enumerate(load_style(args.style))]
+    style_palette = palette(style)
+    if args.tile_format == STRIP_FORMAT and len(style) > STRIP_MAX_STYLES:
+        ap.error(f"形式 {STRIP_FORMAT} のスタイルは {STRIP_MAX_STYLES} 個まで")
     if args.boundary_levels:
         levels_wanted = [int(v) for v in args.boundary_levels.split(",")]
         style = [dict(rule) for rule in style if rule.get("name") != "boundary-municipal"]
@@ -2228,7 +2489,7 @@ def main(argv=None):
         if wide is not None and len(langs) > 1:
             print(f"広域の地図の地名は {langs[0]} だけなので、{', '.join(langs[1:])} の塊は作らない", flush=True)
             langs = langs[:1]
-        LABEL_CONFIG.update(format=2, langs=langs, lang=langs[0])
+        LABEL_CONFIG.update(format=args.tile_format, langs=langs, lang=langs[0])
     db = sqlite3.connect(f"file:{args.mbtiles}?mode=ro", uri=True)
     if not args.dry_run:
         os.makedirs(args.out, exist_ok=True)
@@ -2363,10 +2624,13 @@ def main(argv=None):
         manifest["labelAttribution"] = wide_attribution
     if LABEL_CONFIG["format"] >= 2:
         # version は manifest の形 (1 = タイル 1 枚ずつ。vmt_pack.py のシートは 2) のままにし、タイルの形式は tileFormat に書く
-        manifest["tileFormat"] = 2
+        manifest["tileFormat"] = LABEL_CONFIG["format"]
         manifest["labelLanguages"] = LABEL_CONFIG["langs"]
         # タイルが文字コードで指す字 (共有の字のアトラスから読む字)。ワールドは床の字としてこれだけを作る
         manifest["sharedGlyphs"] = "".join(sorted(shared_glyphs))
+    if LABEL_CONFIG["format"] == STRIP_FORMAT:
+        manifest["vertsPerChunk"] = STRIP_VERTS_PER_CHUNK
+        manifest["palette"] = style_palette
     with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)
     print(f"{len(tiles)} tiles -> {args.out}")
