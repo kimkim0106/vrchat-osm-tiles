@@ -301,7 +301,20 @@ gh workflow run v5.yml --ref v5-format                    # 全国を焼いて R
 gh workflow run v5.yml --ref v5-format -f upload=true     # R2 の v5/ に上げる (焼いてあれば publish だけ動く)
 ```
 
-標高を同じ一覧から 4 分木のタイルで出す試作が `vmt_terrain.py tree` にあります (ワールド側はまだ読まない。`vmt_terrain.py` の冒頭)。
+### 標高タイルの木 (`terrain/v2/`)
+
+1 枚の地図用の標高は、同じ一覧から 4 分木のタイルで出します (`vmt_terrain.py tree`、Actions は `terrain-tree.yml`。手で動かしたときだけ動く)。
+行き先ごとの標高 (`terrain/v1/`) はそのまま残します。
+
+```
+<R2 の公開 URL>/terrain/v2/index.json                 索引 (段ごとの x / y / key / max。key が "" のタイルは海だけで置いていない)
+<R2 の公開 URL>/terrain/v2/tiles/<tz>/<ハッシュ>.bin   標高タイル (256 x 256 点、RGB24、196,608 バイト。名前は中身のハッシュ。gzip にしない)
+```
+
+- 標高タイル (tz, x, y) は地図のズーム tz + 2 のタイル 4 x 4 枚分。段は z3〜z11 (地図の z5〜z13 相当。z3・z4 は広い表示を少ない本数で覆うための段)。
+- 手元で: `python vmt_terrain.py tree OUT [--roots 113/50]` → `tree-check OUT` → `tree-upload OUT --dry-run` (上げるときは `--dry-run` を外し、R2 の環境変数を入れる)。
+- Actions: `gh workflow run terrain-tree.yml --ref v5-format` (焼いて確かめるだけ)。R2 に上げるのは `-f upload=true` を付けたときだけ。
+- ワールド側は索引を `Tools/SeamlessIndex/fetch_terrain.py` で取り込み、標高タイルの URL を地形の部品に焼き込みます。
 
 ### 広域の地図 (日本全体と地方ごと)
 

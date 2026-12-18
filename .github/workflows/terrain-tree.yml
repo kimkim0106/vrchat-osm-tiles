@@ -1,0 +1,119 @@
+name: 標高タイルの木を焼く
+
+# 1 枚の地図用の標高 (ワールド側 Issue #74 の D3) を、地図と同じタイルの一覧 (tiles/japan-L.txt) から 4 分木のタイルで焼く
+# (vmt_terrain.py の冒頭の「標高タイルの木」)。手で動かしたときだけ動く。
+#   - 置き場所は R2 の terrain/v2/ だけ。行き先ごとの標高 (terrain/v1/、terrain.yml)・v4/・v5/・Pages には触れない。
+#   - R2 に上げるのは、入力 upload にチェックを入れ、roots が空 (全部) のときだけ。入れなければ焼いて確かめ、索引を成果物に置くだけ。
+#   - タイルは中身のハッシュの名前で置くので、焼き直しても前のワールドが読むファイルは消えない。上げるのは R2 に無いものだけ。
+#   - 国土地理院の標高タイルは Actions のキャッシュに残すので、2 回目 (upload を付けて動かし直すとき) は取りに行く回数が減る。
+# 手元の機械 (4 並列) では全国 3,600 枚ほどが 10 分前後の見込み (根 2 つ分 570 枚で 70 秒)。
+
+on:
+  workflow_dispatch:
+    inputs:
+      list:
+        description: "タイルの一覧 (リポジトリの中のパス)"
+        required: false
+        default: "tiles/japan-L.txt"
+      roots:
+        description: "この根 (z7) のタイル x/y の下だけ焼く (カンマ区切り。試し用。空なら全部)"
+        required: false
+        default: ""
+      upload:
+        description: "R2 の terrain/v2/ に上げる (チェックしなければ焼いて確かめるだけ。roots が空のときだけ上げる)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terrain-tree
+  cancel-in-progress: false
+
+jobs:
+  tree:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    env:
+      LIST: ${{ inputs.list }}
+      ROOTS: ${{ inputs.roots }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+      R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: 標高タイルのキャッシュ
+        uses: actions/cache@v6
+        with:
+          path: build/dem-cache
+          key: dem-tree-${{ github.run_id }}
+          restore-keys: |
+            dem-tree-
+            dem-
+
+      - name: 焼く
+        run: |
+          set -euo pipefail
+          python vmt_terrain.py tree out --list "$LIST" --roots "$ROOTS" --public "${R2_PUBLIC_URL:-https://tiles.kimkim0106.net}"
+
+      - name: 確かめる
+        run: |
+          set -euo pipefail
+          python vmt_terrain.py tree-check out | tee check.txt
+          { echo '### 標高タイルの木'; echo; echo '```'; cat check.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          python vmt_terrain.py tree-upload out --dry-run | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # ワールド側は、この索引を Tools/SeamlessIndex/fetch_terrain.py で Assets/VMT/Sample/terrain_v2_index.json に置く
+      - uses: actions/upload-artifact@v7
+        with:
+          name: terrain-v2-index
+          path: out/terrain/v2/index.json
+          retention-days: 30
+
+      - name: R2 に上げる
+        if: inputs.upload && inputs.roots == '' && env.R2_ACCOUNT_ID != '' && env.R2_BUCKET != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: python vmt_terrain.py tree-upload out
+
+      - name: 上げていない
+        if: ${{ !inputs.upload || inputs.roots != '' }}
+        run: echo "R2 には上げていない (upload にチェックが無いか、roots で一部だけ焼いた)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # VRChat はリダイレクトを読めず、iOS は gzip の .bin を受け取れないので、上げたものを実際の URL で確かめる (各段の最初と最後のタイル)
+      - name: 上げたものを確かめる
+        if: inputs.upload && inputs.roots == '' && env.R2_ACCOUNT_ID != '' && env.R2_BUCKET != '' && env.R2_PUBLIC_URL != ''
+        run: |
+          set -euo pipefail
+          curl -fsS --compressed -o /dev/null -w "%{http_code} %{url_effective}\n" "${R2_PUBLIC_URL%/}/terrain/v2/index.json"
+          python - <<'PY' > urls.txt
+          import json
+          idx = json.load(open("out/terrain/v2/index.json"))
+          for lv in idx["levels"]:
+              keys = [k for k in lv["key"] if k]
+              for k in dict.fromkeys(keys[:1] + keys[-1:]):
+                  print(f'{idx["base"]}{lv["z"]}/{k}.bin')
+          print(idx["tileBytes"])
+          PY
+          want=$(tail -n 1 urls.txt)
+          for u in $(head -n -1 urls.txt); do
+            enc=$(curl -fsS -D - -o /dev/null -H 'Accept-Encoding: gzip, br' "$u" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-encoding"{print $2}')
+            if [ -n "$enc" ]; then echo "::error::$u が $enc で返る"; exit 1; fi
+            size=$(curl -fsS -o /dev/null -w "%{size_download}" "$u")
+            if [ "$size" != "$want" ]; then echo "::error::$u の大きさが $size ($want のはず)"; exit 1; fi
+            echo "200 $size $u"
+          done
