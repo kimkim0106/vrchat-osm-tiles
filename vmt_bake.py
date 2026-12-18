@@ -1596,6 +1596,9 @@ def _cluster(points, limit):
     return list(groups.values())
 
 
+MERGE_GRID_MIN = 64  # 同名の候補がこれより少なければ総当たりで調べる (merge_labels)
+
+
 def merge_labels(cands, unit_m, z=None, fixed=()):
     """「永田町一丁目」「永田町二丁目」のような丁目違いを近いものどうし 1 つの町名にまとめ (位置は平均)、
     近くにある同名の地名は優先度の高い 1 つだけ残す。タイルをまたいでも行う。
@@ -1624,24 +1627,62 @@ def merge_labels(cands, unit_m, z=None, fixed=()):
             merged["y"] = sum(c["y"] for c in group) / len(group)
             out.append(merged)
     # 同じ種類の中では、近くに同名の点が多いもの (駅なら乗り入れる路線が多いもの) を先に置く
+    # 同名の集まりが大きいとき (全国のコンビニは 1 つの名前で 2 万件ほど) は、総当たりの代わりに格子で近くだけを調べる。
+    # 調べる式と順番は同じなので、結果は総当たりと同じ (格子の 1 マスは、その名前の limit の最大。隣のマスまで見れば足りる)
+    def limit_of(c):
+        return (LABEL_DEDUP_M if c["cat"] == 0 else c.get("dedup", POI_CATEGORIES[c["cat"]]["dedup"])) / unit(c)
+
     groups = {}
     for c in out:
-        groups.setdefault((c["cat"], "".join(c["name"].split())), []).append(c)
-    for (cat, _), members in groups.items():
-        for c in members:
-            limit = (LABEL_DEDUP_M if cat == 0 else c.get("dedup", POI_CATEGORIES[cat]["dedup"])) / unit(c)
-            c["lines"] = sum(1 for d in members if math.hypot(d["x"] - c["x"], d["y"] - c["y"]) <= limit)
+        groups.setdefault((c["cat"], "".join(c["name"].split())), []).append(c)  # 空白の有無の違いは同名とみなす
+    cells = {}  # (種類, 名前) -> 格子の 1 マス (その名前の候補の limit の最大)
+    for key, members in groups.items():
+        limits = [limit_of(c) for c in members]
+        cell = cells[key] = max(limits)
+        if len(members) < MERGE_GRID_MIN or cell <= 0:
+            for c, limit in zip(members, limits):
+                c["lines"] = sum(1 for d in members if math.hypot(d["x"] - c["x"], d["y"] - c["y"]) <= limit)
+            continue
+        grid = {}
+        for d in members:
+            grid.setdefault((int(d["x"] // cell), int(d["y"] // cell)), []).append(d)
+        for c, limit in zip(members, limits):
+            gx, gy = int(c["x"] // cell), int(c["y"] // cell)
+            c["lines"] = sum(1 for ix in (gx - 1, gx, gx + 1) for iy in (gy - 1, gy, gy + 1) for d in grid.get((ix, iy), ())
+                             if math.hypot(d["x"] - c["x"], d["y"] - c["y"]) <= limit)
     out.sort(key=lambda c: (c["pri"], -c["lines"] if c["cat"] else 0, c["rank"], c["name"], c["x"], c["y"]))
     kept = []
-    seen = {}  # (種類, 名前) -> 残したものの位置。駅と地名が同名でも、種類が違えば両方残す (片方を消して出せるように)
+    # (種類, 名前) -> [残したものの位置, 同じ位置を入れた格子 (少ないうちは None)]。
+    # 駅と地名が同名でも、種類が違えば両方残す (片方を消して出せるように)
+    seen = {}
+
+    def remember(key, x, y):
+        e = seen.setdefault(key, [[], None])
+        e[0].append((x, y))
+        cell = cells.get(key, 0)
+        if e[1] is not None:
+            e[1].setdefault((int(x // cell), int(y // cell)), []).append((x, y))
+        elif len(e[0]) >= MERGE_GRID_MIN and cell > 0:
+            e[1] = {}
+            for px, py in e[0]:
+                e[1].setdefault((int(px // cell), int(py // cell)), []).append((px, py))
+
     for c in fixed:
-        seen.setdefault((c["cat"], "".join(c["name"].split())), []).append((c["x"], c["y"]))
+        remember((c["cat"], "".join(c["name"].split())), c["x"], c["y"])
     for c in out:
-        limit = (LABEL_DEDUP_M if c["cat"] == 0 else c.get("dedup", POI_CATEGORIES[c["cat"]]["dedup"])) / unit(c)
-        same = seen.setdefault((c["cat"], "".join(c["name"].split())), [])  # 空白の有無の違いは同名とみなす
-        if any(math.hypot(x - c["x"], y - c["y"]) <= limit for x, y in same):
-            continue
-        same.append((c["x"], c["y"]))
+        limit = limit_of(c)
+        key = (c["cat"], "".join(c["name"].split()))
+        e = seen.get(key)
+        if e is not None:
+            if e[1] is None:
+                near = e[0]
+            else:
+                cell = cells[key]
+                gx, gy = int(c["x"] // cell), int(c["y"] // cell)
+                near = (p for ix in (gx - 1, gx, gx + 1) for iy in (gy - 1, gy, gy + 1) for p in e[1].get((ix, iy), ()))
+            if any(math.hypot(x - c["x"], y - c["y"]) <= limit for x, y in near):
+                continue
+        remember(key, c["x"], c["y"])
         kept.append(c)
     return kept
 

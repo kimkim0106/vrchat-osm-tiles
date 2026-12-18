@@ -32,6 +32,14 @@ baseH x SAMPLES 行。1 点 3 バイト (RGB24)。値は国土地理院の dem_p
 標高は国土地理院の標高タイル (dem_png、DEM10B。https://maps.gsi.go.jp/development/ichiran.html)。使うときは出典の表示が要る
 (ワールドの説明板に書く)。取ったタイルは --cache に残す。取得は curl (Python の urllib はプロキシの後ろで途中で切れることがあった)。
 
+標高タイルの木 (tree。試作。ワールド側 Issue #74 の D3): 床ごとの 1 本ではなく、地図と同じタイルの一覧 (vmt_v5.py の
+tiles/japan-L.txt) から、標高を 4 分木のタイルで出す。ワールド側はまだこの形を読まない (どの形にするかは利用者が決める)。
+  python vmt_terrain.py tree OUT --list tiles/japan-L.txt [--roots 113/50] [--map-zooms 7-13] [--public URL]
+  標高タイル (tz, x, y) = 地図のズーム tz + 2 のタイル 4 x 4 枚分 = 256 x 256 点 (地図のタイル 1 枚 = 64 点。床ごとの .bin と同じ細かさ)。
+  1 本 196,608 バイト (小分けの上限 256 KiB 以下なので、iOS でも 1 回で取れる)。形式は床ごとの .bin と同じ (RGB24、0.01 m、行 0 = 北)。
+  作るのは、一覧のそのズームのタイルを 1 枚でも含む標高タイルだけ。全部 0 m (海だけ) のタイルは置かず、索引の key を "" にする。
+  OUT/terrain/v2/tiles/<tz>/<SHA-256 の先頭 16 桁>.bin と OUT/terrain/v2/index.json (段ごとの列 x / y / key / max)。
+
 どの地域を焼くか: --public の terrain/v1/floors/<地域>.json がまだ無い地域と、--rebuild に指定した地域 (all で全部)。
 国土地理院のデータは更新されることがあるので、焼き直すと中身 (ハッシュ) が変わりうる。そのときは新しい名前で置き、
 床の索引だけが新しいものを指す (古い .bin は残るので、古いワールドはそのまま読める)。
@@ -261,6 +269,59 @@ def cmd_build(args):
     print(f"焼いた地域 {made}")
 
 
+TREE_PREFIX = "terrain/v2"
+TREE_SPAN = 4              # 標高タイル 1 枚 = 地図のタイル TREE_SPAN x TREE_SPAN 枚 (ズームは 2 つ上)
+TREE_SHIFT = 2
+
+
+def cmd_tree(args):
+    """タイルの一覧から、標高タイルの木を OUT/terrain/v2/ に作る (試作)。"""
+    import vmt_v5
+    tiles = vmt_v5.read_tiles(args.list)
+    if args.roots:
+        roots = {tuple(int(v) for v in s.split("/")) for s in args.roots.split(",") if s}
+        tiles = {t for t in tiles if (t[1] >> (t[0] - vmt_v5.ROOT_ZOOM), t[2] >> (t[0] - vmt_v5.ROOT_ZOOM)) in roots}
+    z0, _, z1 = args.map_zooms.partition("-")
+    z0, z1 = int(z0), int(z1 or z0)
+    public = args.public.rstrip("/")
+    n = args.samples * TREE_SPAN
+    levels, total, made, flat = [], 0, 0, 0
+    t0 = time.time()
+    for zt in range(z0, z1 + 1):
+        tz = zt - TREE_SHIFT
+        want = sorted({(x >> TREE_SHIFT, y >> TREE_SHIFT) for z, x, y in tiles if z == zt}, key=lambda p: (p[1], p[0]))
+        cols = {"x": [], "y": [], "key": [], "max": []}
+        ddir = os.path.join(args.out, TREE_PREFIX, "tiles", str(tz))
+        os.makedirs(ddir, exist_ok=True)
+        dem_zoom = None
+        for x, y in want:
+            level = {"z": zt, "minX": x << TREE_SHIFT, "minY": y << TREE_SHIFT, "w": TREE_SPAN, "h": TREE_SPAN}
+            hgt, dem_zoom, _, _ = bake(level, args.samples, args.cache)
+            data = encode(hgt)
+            key = ""
+            if hgt.any():
+                key = hashlib.sha256(data).hexdigest()[:16]
+                with open(os.path.join(ddir, f"{key}.bin"), "wb") as f:
+                    f.write(data)
+                made += 1
+                total += len(data)
+            else:
+                flat += 1
+            cols["x"].append(x)
+            cols["y"].append(y)
+            cols["key"].append(key)
+            cols["max"].append(round(float(hgt.max()), 1))
+        levels.append({"z": tz, "mapZoom": zt, "demZoom": dem_zoom, "count": len(want), **cols})
+        print(f"z{tz} (地図の z{zt}): 標高タイル {len(want)} 枚 (うち全部 0 m が {cols['key'].count('')} 枚)、"
+              f"{time.time() - t0:.0f} 秒", flush=True)
+    index = {"version": 2, "encoding": "gsi-dem-rgb24", "samplesPerTile": args.samples, "tileSamples": n,
+             "tileBytes": n * n * 3, "mapZoomShift": TREE_SHIFT, "base": f"{public}/{TREE_PREFIX}/tiles/",
+             "httpEncoding": HTTP_ENCODING, "attribution": ATTRIBUTION, "levels": levels}
+    with open(os.path.join(args.out, TREE_PREFIX, "index.json"), "w", encoding="utf-8") as f:
+        json.dump(index, f, ensure_ascii=False, separators=(",", ":"))
+    print(f"標高タイル {made} 枚 ({total / 1e6:.1f} MB)、全部 0 m で置かないもの {flat} 枚 -> {os.path.join(args.out, TREE_PREFIX)}")
+
+
 def cmd_upload(args):
     import r2_upload  # aws CLI と gzip の手順は R2 の地域と同じ
     bucket = os.environ["R2_BUCKET"]
@@ -295,11 +356,21 @@ def main():
     b.add_argument("--rebuild", default="", help="R2 にあっても焼き直す地域 (カンマ区切り、all で全部)")
     b.add_argument("--samples", type=int, default=64, help="base タイル 1 枚の一辺の点の数")
     b.add_argument("--cache", default="build/dem-cache", help="取った標高タイルの置き場所")
+    t = sub.add_parser("tree", help="タイルの一覧から標高タイルの木を作る (試作。上げる手順はまだ無い)")
+    t.add_argument("out")
+    t.add_argument("--list", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "tiles", "japan-L.txt"))
+    t.add_argument("--roots", default="", help="この根 (z7) のタイル x/y の下だけ (カンマ区切り。試し用)")
+    t.add_argument("--map-zooms", default="7-13", help="標高を出す地図のズーム (標高タイルのズームはこれより 2 小さい)")
+    t.add_argument("--public", default="https://tiles.kimkim0106.net", help="R2 の公開 URL (索引の base に使う)")
+    t.add_argument("--samples", type=int, default=64, help="地図のタイル 1 枚の一辺の点の数")
+    t.add_argument("--cache", default="build/dem-cache", help="取った標高タイルの置き場所")
     u = sub.add_parser("upload", help="焼いたものを R2 に上げる")
     u.add_argument("out")
     args = ap.parse_args()
     if args.cmd == "build":
         cmd_build(args)
+    elif args.cmd == "tree":
+        cmd_tree(args)
     else:
         cmd_upload(args)
 
