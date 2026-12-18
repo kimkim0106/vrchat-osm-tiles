@@ -1,0 +1,407 @@
+name: v5 をタイルの一覧から焼く
+
+# VMT-DT v5 (1 枚の地図用。ワールド側 Issue #74) を、地域の表ではなくタイルの一覧 (tiles/japan-L.txt) から焼く (vmt_v5.py の冒頭)。
+# 手で動かしたときだけ動く。Pages には出さない。v4 までの Release・R2 の v4/ までのファイルには触れない。
+#   - 焼いたバッチは Release (タグ v5) に <バッチ>.tar.gz として保存する。Release にあるバッチは焼かない
+#     (途中で失敗したら「Re-run failed jobs」か、もう一度動かせば続きから焼く)。
+#   - 試しに狭い一覧を焼くときは、入力 release を v5-test などにする (v5 に試しのバッチを混ぜると、本番で焼き直されない)。
+#   - R2 の v5/ に上げるのは、入力 upload にチェックを入れ、release が v5 のときだけ (入れなければ焼いて Release に保存し、大きさを Summary に出す)。
+#
+# job: plan (焼くバッチを決める) → source (一覧の範囲の MBTiles を 1 本) → candidates (ラベルの候補。数組に分ける)
+#      → labels (全部合わせて置く) → bake (バッチごとに焼いて Release に保存) → publish (Release から戻して配る形にし、upload なら R2 へ)
+
+on:
+  workflow_dispatch:
+    inputs:
+      list:
+        description: "タイルの一覧 (リポジトリの中のパス)"
+        required: false
+        default: "tiles/japan-L.txt"
+      area:
+        description: "OSM の元データの地域 (japan か Geofabrik の地方。試しに狭い一覧を焼くとき)"
+        required: false
+        default: "japan"
+      release:
+        description: "焼いたバッチを保存する Release のタグ (試しに狭い一覧を焼くときは v5-test など、別のタグにする)"
+        required: false
+        default: "v5"
+      upload:
+        description: "R2 の v5/ に上げる (チェックしなければ Release に保存するだけ)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v5
+  cancel-in-progress: false
+
+env:
+  PLANETILER_VERSION: 0.10.2
+  PLANETILER_SHA256: f310bd0413e2e4512b27f4046d418664e8e1d3bf31603c2a70e23de06c167e4d
+  NOTO_TAG: Sans2.004
+  NOTO_SHA256: b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a
+  LIST: ${{ inputs.list }}
+  AREA: ${{ inputs.area }}
+  REL: ${{ inputs.release }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write   # Release を作る
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      bake_matrix: ${{ steps.plan.outputs.bake_matrix }}
+      cand_matrix: ${{ steps.plan.outputs.cand_matrix }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+
+      - name: 焼くバッチを決める
+        id: plan
+        run: |
+          set -euo pipefail
+          mkdir -p v5/owns
+          if gh release view "$REL" > /dev/null 2>&1; then
+            gh release view "$REL" --json assets -q '.assets[].name' > v5/assets.txt
+            if grep -q '\.own\.json\.gz$' v5/assets.txt; then
+              gh release download "$REL" --dir v5/owns --pattern '*.own.json.gz'
+            fi
+          else
+            : > v5/assets.txt
+            gh release create "$REL" --target "$GITHUB_SHA" --title "$REL のバッチ" \
+              --notes "VMT-DT v5 (タイルの一覧から焼いたバッチ)。<バッチ>.tar.gz を site/ に展開すると v5/<バッチ>/own/ になる。"
+          fi
+          python vmt_v5.py inventory --owns v5/owns --inventory v5/inventory.json
+          python vmt_v5.py check --list "$LIST" --inventory v5/inventory.json --area "$AREA"
+          python vmt_v5.py plan --list "$LIST" --inventory v5/inventory.json --assets v5/assets.txt > plan.json
+          grep '\.tar\.gz$' v5/assets.txt | sed 's/\.tar\.gz$//' > v5/done.txt || true
+          python - <<'EOF'
+          import json, os
+          p = json.load(open("plan.json"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"count={p['count']}\n")
+              f.write(f"bake_matrix={json.dumps(p['bake_matrix'])}\n")
+              f.write(f"cand_matrix={json.dumps(p['cand_matrix'])}\n")
+          line = f"焼くバッチ {p['count']} 個 ({p['tiles']} タイル)、Release にあるバッチ {p['done']} 個"
+          print(line)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(line + "\n")
+          EOF
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: v5-inventory
+          path: |
+            v5/inventory.json
+            v5/done.txt
+          retention-days: 3
+
+  # 一覧の範囲を覆う MBTiles を 1 本作る (どのバッチも同じ元データから焼く)
+  source:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: pip
+
+      - name: ディスクを空ける
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - run: pip install -r requirements.txt
+
+      - name: 道具のキャッシュ
+        uses: actions/cache@v6
+        with:
+          path: build/tools
+          key: tools-planetiler-${{ env.PLANETILER_VERSION }}-noto-${{ env.NOTO_TAG }}
+
+      - name: planetiler とフォントを取ってくる
+        run: |
+          mkdir -p build/tools
+          cd build/tools
+          [ -f planetiler.jar ] || curl -fsSL -o planetiler.jar \
+            "https://github.com/onthegomap/planetiler/releases/download/v${PLANETILER_VERSION}/planetiler.jar"
+          [ -f NotoSansCJK-Regular.ttc ] || curl -fsSL -o NotoSansCJK-Regular.ttc \
+            "https://github.com/notofonts/noto-cjk/raw/${NOTO_TAG}/Sans/OTC/NotoSansCJK-Regular.ttc"
+          printf '%s  planetiler.jar\n%s  NotoSansCJK-Regular.ttc\n' "$PLANETILER_SHA256" "$NOTO_SHA256" | sha256sum -c -
+
+      - name: 日付
+        id: osm
+        run: echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      # pages.yml の osm job と同じキャッシュ (今日のものがあれば取らない)
+      - name: 元データのキャッシュ
+        uses: actions/cache@v6
+        with:
+          path: build/osm-cache/${{ inputs.area }}
+          key: osm-${{ inputs.area }}-${{ steps.osm.outputs.date }}
+          restore-keys: osm-${{ inputs.area }}-
+
+      - name: MBTiles を作る
+        run: |
+          set -euo pipefail
+          python vmt_v5.py source --list "$LIST" --area "$AREA" --tools build/tools --work build --java-mem 8g
+          mkdir -p v5/mbtiles
+          mv build/v5-source.mbtiles v5/mbtiles/
+          ls -la v5/mbtiles
+          df -h / | tail -1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: v5-mbtiles
+          path: v5/mbtiles/
+          retention-days: 3
+          compression-level: 0
+
+  # ラベルの候補を集める (バッチを数組に分けて並行)
+  candidates:
+    needs: [plan, source]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.cand_matrix) }}
+    name: candidates (${{ matrix.part }})
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: 道具のキャッシュ
+        uses: actions/cache@v6
+        with:
+          path: build/tools
+          key: tools-planetiler-${{ env.PLANETILER_VERSION }}-noto-${{ env.NOTO_TAG }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: v5-mbtiles
+          path: v5/mbtiles
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: v5-inventory
+          path: v5
+
+      - name: 候補を集める
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          python vmt_v5.py candidates --list "$LIST" --inventory v5/inventory.json --skip v5/done.txt --part "$PART" \
+            --mbtiles v5/mbtiles/v5-source.mbtiles --tools build/tools --out v5/cands
+          echo "part=${PART%%/*}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: v5-cands-${{ env.part }}
+          path: v5/cands/
+          retention-days: 3
+
+  # この実行で焼くバッチのラベルをすべて合わせて置く。Release にあるバッチの置いたラベルは動かさない
+  labels:
+    needs: [plan, candidates]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: 道具のキャッシュ
+        uses: actions/cache@v6
+        with:
+          path: build/tools
+          key: tools-planetiler-${{ env.PLANETILER_VERSION }}-noto-${{ env.NOTO_TAG }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: v5-inventory
+          path: v5
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: v5-cands-*
+          path: v5/cands
+          merge-multiple: true
+
+      - name: ラベルを置く
+        run: |
+          set -euo pipefail
+          mkdir -p v5/frozen
+          if [ -s v5/done.txt ]; then
+            gh release download "$REL" --dir v5/frozen --pattern '*.labels.json.gz'
+          fi
+          python vmt_v5.py labels --list "$LIST" --inventory v5/inventory.json --tools build/tools \
+            --cands v5/cands --frozen v5/frozen --plans v5/plans
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: v5-plans
+          path: v5/plans/
+          retention-days: 3
+
+  # 1 バッチ = 1 job。焼いたらすぐ Release に保存する
+  bake:
+    needs: [plan, labels]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 300
+    permissions:
+      contents: write   # Release に保存する
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.plan.outputs.bake_matrix) }}
+    name: bake (${{ matrix.name }}, ${{ matrix.tiles }} タイル)
+    env:
+      GH_TOKEN: ${{ github.token }}
+      N: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: 道具のキャッシュ
+        uses: actions/cache@v6
+        with:
+          path: build/tools
+          key: tools-planetiler-${{ env.PLANETILER_VERSION }}-noto-${{ env.NOTO_TAG }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: v5-mbtiles
+          path: v5/mbtiles
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: v5-plans
+          path: v5/plans
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: v5-inventory
+          path: v5
+
+      - name: 焼いて Release に保存する
+        run: |
+          set -euo pipefail
+          mkdir -p pack
+          python vmt_v5.py bake --list "$LIST" --inventory v5/inventory.json --batch "$N" \
+            --mbtiles v5/mbtiles/v5-source.mbtiles --plans v5/plans --site site --tools build/tools --work build \
+            --jobs "$(nproc)" --out pack
+          tar -czf "pack/$N.tar.gz" -C site "v5/$N"
+          cp "site/v5/$N/own/labels.json.gz" "pack/$N.labels.json.gz"
+          # 持ち物の一覧と置いたラベルを先に、バッチ (tar.gz。plan が「焼いた」とみなす印) を最後に保存する
+          gh release upload "$REL" "pack/$N.own.json.gz" "pack/$N.labels.json.gz" --clobber
+          gh release upload "$REL" "pack/$N.tar.gz" --clobber
+          ls -la pack
+          echo "$N: Release $REL に保存した"
+
+  # Release からすべてのバッチを戻して配る形にし、大きさを出す。upload なら R2 の v5/ に上げる
+  publish:
+    needs: [plan, bake]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.bake.result == 'success' || needs.bake.result == 'skipped') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ vars.R2_BUCKET }}
+      R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: ディスクを空ける
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: 保存してあるバッチを戻す
+        run: |
+          set -euo pipefail
+          mkdir -p site dl
+          gh release view "$REL" --json assets -q '.assets[].name' | grep '\.tar\.gz$' > restore.txt
+          while read -r n; do
+            gh release download "$REL" --dir dl --pattern "$n" --clobber
+            tar -xzf "dl/$n" -C site
+            rm "dl/$n"
+          done < restore.txt
+          wc -l restore.txt
+          df -h / | tail -1
+
+      - name: 配る形にする
+        run: |
+          set -euo pipefail
+          python vmt_v5.py publish --site site --r2 r2site --pages pagessite | tee publish.log
+          { echo '```'; sed -n '/^  段/,$p' publish.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          du -sh r2site pagessite
+
+      # ワールド側で索引を作るのに使う (R2 に上げていなくても取れるように)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: v5-manifests
+          path: |
+            r2site/v5/index.json
+            r2site/v5/batches/
+          retention-days: 14
+
+      - name: R2 に上げる
+        if: inputs.upload && inputs.release == 'v5' && env.R2_ACCOUNT_ID != '' && env.R2_BUCKET != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: python vmt_v5.py upload r2site
+
+      - name: 上げていない
+        if: ${{ !inputs.upload || inputs.release != 'v5' }}
+        run: echo "R2 には上げていない (upload にチェックが無いか、Release が v5 ではない)。Release $REL に保存した" | tee -a "$GITHUB_STEP_SUMMARY"
